@@ -1,6 +1,7 @@
 //! RGIDE main window.
 
 use crate::compiler::{self, CompilerLookup, fmt_command};
+use crate::explorer::FolderExpansion;
 use crate::file_tree::{self, FsNode};
 use crate::git::{self, FileStatus, GutterMark, RepoState};
 use crate::grammar::LANGUAGE_NAME;
@@ -9,7 +10,7 @@ use crate::lsp::client::{LspClient, diagnostic_char_range};
 use crate::mod_blocks::{self, DEFAULT_PALETTE};
 use crate::pos::lsp_to_char_position;
 use crate::run::run_cwd;
-use crate::settings::Settings;
+use crate::settings::{self, Settings};
 use crate::terminal::{TermEvent, TerminalSession};
 use crate::text::{read_normalized, write_with_ending};
 use crate::uri::{path_to_uri, uri_to_path};
@@ -28,7 +29,7 @@ use gpui_component::input::{
 use gpui_component::list::ListItem;
 use gpui_component::menu::{DropdownMenu as _, PopupMenu};
 use gpui_component::status_bar::StatusBar;
-use gpui_component::tree::{TreeItem, TreeState, tree};
+use gpui_component::tree::{TreeEvent, TreeItem, TreeState, tree};
 use gpui_component::{ActiveTheme, IconName, Root, Sizable, TitleBar, h_flex, v_flex};
 use lsp_types::{CompletionContext, CompletionResponse, Hover, LocationLink, ShowDocumentParams};
 use std::cell::RefCell;
@@ -73,6 +74,24 @@ struct ModTint {
     colors: Rc<RefCell<HashMap<usize, u32>>>,
 }
 
+#[derive(Clone)]
+struct ExplorerResize;
+
+#[derive(Clone)]
+struct OutputResize;
+
+impl Render for ExplorerResize {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
+impl Render for OutputResize {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
 impl LineDecorationProvider for ModTint {
     fn line_decorations(&self, rows: Range<usize>, _cx: &App) -> Vec<LineDecoration> {
         let map = self.colors.borrow();
@@ -106,9 +125,15 @@ pub struct RgideApp {
     show_output: bool,
     explorer_gen: u64,
     output_gen: u64,
+    explorer_width: f32,
+    output_height: f32,
+    panel_dragged: bool,
+    explorer_drag: Option<(f32, f32)>,
+    output_drag: Option<(f32, f32)>,
     settings_open: bool,
     status: String,
     poll_armed: bool,
+    folder_expansion: FolderExpansion,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -123,6 +148,8 @@ impl RgideApp {
         let color_picker = cx.new(|cx| ColorPickerState::new(window, cx));
         let show_explorer = settings.show_explorer;
         let show_output = settings.show_output;
+        let explorer_width = settings.explorer_width as f32;
+        let output_height = settings.output_height as f32;
         let mut app = Self {
             workspace: Workspace::default(),
             editors: Vec::new(),
@@ -145,9 +172,15 @@ impl RgideApp {
             show_output,
             explorer_gen: 0,
             output_gen: 0,
+            explorer_width,
+            output_height,
+            panel_dragged: false,
+            explorer_drag: None,
+            output_drag: None,
             settings_open: false,
             status: "Ready".into(),
             poll_armed: false,
+            folder_expansion: FolderExpansion::default(),
             _subscriptions: Vec::new(),
         };
 
@@ -168,6 +201,18 @@ impl RgideApp {
             }
         });
         app._subscriptions.push(color_sub);
+
+        let tree_sub = cx.subscribe(&app.tree_state, {
+            move |this, _, event: &TreeEvent, _cx| match event {
+                TreeEvent::Expanded(id) => {
+                    this.folder_expansion.set_expanded(id.to_string(), true);
+                }
+                TreeEvent::Collapsed(id) => {
+                    this.folder_expansion.set_expanded(id.to_string(), false);
+                }
+            }
+        });
+        app._subscriptions.push(tree_sub);
 
         app.refresh_compiler_status();
         if let Some(folder) = launch.folder.clone() {
@@ -264,6 +309,7 @@ impl RgideApp {
     fn open_folder_path(&mut self, folder: PathBuf, _window: &mut Window, cx: &mut Context<Self>) {
         let folder = absolutize(folder);
         self.workspace.open_folder(folder.clone());
+        self.folder_expansion.clear();
         self.reload_tree(cx);
         self.start_lsp(cx);
         self.refresh_git(cx);
@@ -274,7 +320,12 @@ impl RgideApp {
         let Some(folder) = self.workspace.root.clone() else {
             return;
         };
-        let items = tree_items(&file_tree::scan_folder(&folder), &self.git, &folder);
+        let items = tree_items(
+            &file_tree::scan_folder(&folder),
+            &self.git,
+            &folder,
+            &self.folder_expansion,
+        );
         self.tree_state.update(cx, |state, cx| {
             state.set_items(items, cx);
         });
@@ -573,15 +624,14 @@ impl RgideApp {
         }
         let cwd = run_cwd(&path, self.workspace.root.as_ref());
         self.stop_terminal();
-        let file = path.to_string_lossy().to_string();
-        match TerminalSession::spawn_program(&found.path, &["run", &file], Some(&cwd)) {
-            Ok(session) => {
-                self.terminal_output =
-                    format!("$ {} run {}\n", found.path.display(), path.display());
+        self.terminal_exit_reported = false;
+        self.show_output = true;
+        self.bottom_tab = BottomTab::Terminal;
+        match start_run_session(&found.path, &path, &cwd) {
+            Ok((session, banner)) => {
+                self.terminal_output = banner;
                 self.terminal = Some(session);
                 self.terminal_running = true;
-                self.show_output = true;
-                self.bottom_tab = BottomTab::Terminal;
                 self.status = "Running…".into();
             }
             Err(err) => self.status = err,
@@ -637,8 +687,6 @@ impl RgideApp {
         if let Some(session) = &self.terminal {
             if let Err(err) = session.write_line(&line) {
                 self.status = err;
-            } else {
-                self.terminal_output.push_str(&format!("> {line}\n"));
             }
         }
         state.update(cx, |input, cx| {
@@ -890,6 +938,46 @@ impl RgideApp {
         let _ = self.settings.save();
     }
 
+    fn begin_explorer_drag(&mut self, x: f32) {
+        self.explorer_drag = Some((x, self.explorer_width));
+    }
+
+    fn begin_output_drag(&mut self, y: f32) {
+        self.output_drag = Some((y, self.output_height));
+    }
+
+    fn resize_explorer_to(&mut self, x: f32, cx: &mut Context<Self>) {
+        let Some((start_x, start_width)) = self.explorer_drag else {
+            return;
+        };
+        self.explorer_width = settings::clamp_explorer_width(start_width + (x - start_x)) as f32;
+        self.panel_dragged = true;
+        cx.notify();
+    }
+
+    fn resize_output_to(&mut self, y: f32, cx: &mut Context<Self>) {
+        let Some((start_y, start_height)) = self.output_drag else {
+            return;
+        };
+        // Dragging the top edge up grows the bottom panel.
+        self.output_height = settings::clamp_output_height(start_height + (start_y - y)) as f32;
+        self.panel_dragged = true;
+        cx.notify();
+    }
+
+    fn finish_panel_drag(&mut self, cx: &mut Context<Self>) {
+        self.explorer_drag = None;
+        self.output_drag = None;
+        if !self.panel_dragged {
+            return;
+        }
+        self.panel_dragged = false;
+        self.settings.explorer_width = self.explorer_width as u32;
+        self.settings.output_height = self.output_height as u32;
+        self.persist_settings();
+        cx.notify();
+    }
+
     fn apply_picked_color(&mut self, color: Hsla, cx: &mut Context<Self>) {
         let Some(name) = self.color_target.clone() else {
             return;
@@ -1059,14 +1147,24 @@ fn absolutize(path: PathBuf) -> PathBuf {
     dunce::canonicalize(&joined).unwrap_or(joined)
 }
 
-fn tree_items(node: &FsNode, git: &RepoState, root: &std::path::Path) -> Vec<TreeItem> {
+fn tree_items(
+    node: &FsNode,
+    git: &RepoState,
+    root: &std::path::Path,
+    expansion: &FolderExpansion,
+) -> Vec<TreeItem> {
     node.children
         .iter()
-        .map(|child| node_to_item(child, git, root))
+        .map(|child| node_to_item(child, git, root, expansion))
         .collect()
 }
 
-fn node_to_item(node: &FsNode, git: &RepoState, root: &std::path::Path) -> TreeItem {
+fn node_to_item(
+    node: &FsNode,
+    git: &RepoState,
+    root: &std::path::Path,
+    expansion: &FolderExpansion,
+) -> TreeItem {
     let id = node.path.to_string_lossy().to_string();
     let mut label = node.name.clone();
     if !node.is_dir
@@ -1075,17 +1173,65 @@ fn node_to_item(node: &FsNode, git: &RepoState, root: &std::path::Path) -> TreeI
         label = format!("{}  {}", node.name, status.label());
     }
     if node.is_dir {
+        let expanded = expansion.is_expanded(&id);
         TreeItem::new(id, label)
             .folder(true)
-            .expanded(true)
+            .expanded(expanded)
             .children(
                 node.children
                     .iter()
-                    .map(|child| node_to_item(child, git, root))
+                    .map(|child| node_to_item(child, git, root, expansion))
                     .collect::<Vec<_>>(),
             )
     } else {
         TreeItem::new(id, label)
+    }
+}
+
+/// Prefer a native binary so `print` is visible before `io.read_line`.
+/// `rosegold run` keeps stdout in the interpreter until the process exits.
+fn start_run_session(
+    compiler: &std::path::Path,
+    file: &std::path::Path,
+    cwd: &std::path::Path,
+) -> Result<(TerminalSession, String), String> {
+    let output = compiler::native_run_path(file);
+    if let Some(parent) = output.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut link = compiler::link_command(compiler, file, &output);
+    link.current_dir(cwd);
+    match link.output() {
+        Ok(result) if result.status.success() && output.is_file() => {
+            let session = TerminalSession::spawn_program(&output, &[], Some(cwd))?;
+            let banner = format!(
+                "$ {} llvm --link {}\n$ {}\n",
+                compiler.display(),
+                file.display(),
+                output.display()
+            );
+            Ok((session, banner))
+        }
+        other => {
+            let detail = match other {
+                Ok(result) => {
+                    let mut text = String::from_utf8_lossy(&result.stderr).into_owned();
+                    if text.trim().is_empty() {
+                        text = String::from_utf8_lossy(&result.stdout).into_owned();
+                    }
+                    text
+                }
+                Err(err) => err.to_string(),
+            };
+            let file_arg = file.to_string_lossy().to_string();
+            let session = TerminalSession::spawn_program(compiler, &["run", &file_arg], Some(cwd))?;
+            let banner = format!(
+                "$ {} run {}\nNative link unavailable ({detail}). Interpreter output appears after the program exits, so prompts may show only after input.\n",
+                compiler.display(),
+                file.display()
+            );
+            Ok((session, banner))
+        }
     }
 }
 
@@ -1174,6 +1320,24 @@ impl Render for RgideApp {
                 cx.notify();
             }))
             .on_action(|_: &Quit, _, cx| cx.quit())
+            .on_drag_move(
+                cx.listener(|this, event: &DragMoveEvent<ExplorerResize>, _, cx| {
+                    this.resize_explorer_to(event.event.position.x.as_f32(), cx);
+                }),
+            )
+            .on_drag_move(
+                cx.listener(|this, event: &DragMoveEvent<OutputResize>, _, cx| {
+                    this.resize_output_to(event.event.position.y.as_f32(), cx);
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.finish_panel_drag(cx)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.finish_panel_drag(cx)),
+            )
             .child(
                 TitleBar::new().child(
                     h_flex()
@@ -1205,8 +1369,14 @@ impl Render for RgideApp {
                         h_flex()
                             .flex_1()
                             .child(self.render_explorer_slot(cx))
+                            .when(self.show_explorer, |this| {
+                                this.child(self.render_explorer_handle(cx))
+                            })
                             .child(div().flex_1().h_full().child(self.render_center(cx))),
                     )
+                    .when(self.show_output, |this| {
+                        this.child(self.render_output_handle(cx))
+                    })
                     .child(self.render_output_slot(cx)),
             )
             .when(self.settings_open, |this| {
@@ -1343,20 +1513,23 @@ impl RgideApp {
 
     fn render_explorer_slot(&self, cx: &mut Context<Self>) -> AnyElement {
         let show = self.show_explorer;
+        let chosen = self.explorer_width;
         let panel = div()
             .id("explorer-slot")
             .h_full()
             .overflow_hidden()
             .child(self.render_sidebar(cx));
         if self.explorer_gen == 0 {
-            panel.w(px(if show { 260. } else { 0. })).into_any_element()
+            panel
+                .w(px(settings::visible_panel_size(show, chosen as u32)))
+                .into_any_element()
         } else {
             panel
                 .with_animation(
                     ("explorer", self.explorer_gen),
                     Animation::new(Duration::from_millis(180)).with_easing(ease_in_out),
                     move |el, t| {
-                        let width = if show { 260. * t } else { 260. * (1.0 - t) };
+                        let width = if show { chosen * t } else { chosen * (1.0 - t) };
                         el.w(px(width))
                     },
                 )
@@ -1366,20 +1539,23 @@ impl RgideApp {
 
     fn render_output_slot(&self, cx: &mut Context<Self>) -> AnyElement {
         let show = self.show_output;
+        let chosen = self.output_height;
         let panel = div()
             .id("output-slot")
             .w_full()
             .overflow_hidden()
             .child(self.render_bottom(cx));
         if self.output_gen == 0 {
-            panel.h(px(if show { 220. } else { 0. })).into_any_element()
+            panel
+                .h(px(settings::visible_panel_size(show, chosen as u32)))
+                .into_any_element()
         } else {
             panel
                 .with_animation(
                     ("output", self.output_gen),
                     Animation::new(Duration::from_millis(180)).with_easing(ease_in_out),
                     move |el, t| {
-                        let height = if show { 220. * t } else { 220. * (1.0 - t) };
+                        let height = if show { chosen * t } else { chosen * (1.0 - t) };
                         el.h(px(height))
                     },
                 )
@@ -1387,12 +1563,48 @@ impl RgideApp {
         }
     }
 
+    fn render_explorer_handle(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("explorer-resize")
+            .w(px(5.))
+            .h_full()
+            .flex_none()
+            .cursor_col_resize()
+            .bg(cx.theme().border)
+            .hover(|this| this.bg(cx.theme().primary))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _, _| {
+                    this.begin_explorer_drag(event.position.x.as_f32());
+                }),
+            )
+            .on_drag(ExplorerResize, |_, _, _, cx| cx.new(|_| ExplorerResize))
+    }
+
+    fn render_output_handle(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("output-resize")
+            .h(px(5.))
+            .w_full()
+            .flex_none()
+            .cursor_row_resize()
+            .bg(cx.theme().border)
+            .hover(|this| this.bg(cx.theme().primary))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _, _| {
+                    this.begin_output_drag(event.position.y.as_f32());
+                }),
+            )
+            .on_drag(OutputResize, |_, _, _, cx| cx.new(|_| OutputResize))
+    }
+
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let view = cx.entity();
         let git = self.git.clone();
         let root = self.workspace.root.clone();
         v_flex()
-            .w(px(260.))
+            .w(px(self.explorer_width))
             .h_full()
             .bg(cx.theme().sidebar)
             .text_color(cx.theme().sidebar_foreground)
@@ -1539,7 +1751,7 @@ impl RgideApp {
     fn render_bottom(&self, cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()
             .w_full()
-            .h(px(220.))
+            .h(px(self.output_height))
             .bg(cx.theme().muted)
             .child(
                 h_flex()

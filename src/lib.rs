@@ -2,6 +2,7 @@
 
 pub mod app;
 pub mod compiler;
+pub mod explorer;
 pub mod file_tree;
 pub mod git;
 pub mod grammar;
@@ -11,6 +12,7 @@ pub mod lsp;
 pub mod mod_blocks;
 pub mod pos;
 pub mod run;
+pub mod samples;
 pub mod settings;
 pub mod terminal;
 pub mod text;
