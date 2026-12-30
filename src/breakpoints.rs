@@ -56,6 +56,30 @@ impl BreakpointStore {
         }
     }
 
+    /// Drop every breakpoint in every file.
+    pub fn clear_all(&mut self) {
+        self.files.clear();
+    }
+
+    /// Forget breakpoints for `path`, or for every file under a deleted folder.
+    pub fn remove_path(&mut self, path: &Path) {
+        self.files.retain(|file, _| !path_matches(file, path));
+    }
+
+    /// Move breakpoints from `from` to `to`, including files inside a renamed folder.
+    pub fn rename_path(&mut self, from: &Path, to: &Path) {
+        let moved: Vec<(String, Vec<usize>)> = self
+            .files
+            .iter()
+            .filter(|(file, _)| path_matches(file, from))
+            .map(|(file, lines)| (rewrite_key(file, from, to), lines.clone()))
+            .collect();
+        self.remove_path(from);
+        for (file, lines) in moved {
+            self.files.insert(file, lines);
+        }
+    }
+
     /// Move breakpoints after `old` is replaced by `new`.
     pub fn follow_edit(&mut self, file: &Path, old: &str, new: &str) {
         let Some(lines) = self.files.get_mut(&key(file)) else {
@@ -77,6 +101,25 @@ pub fn breakpoints_path() -> PathBuf {
 
 fn key(file: &Path) -> String {
     file.to_string_lossy().into_owned()
+}
+
+fn path_matches(file: &str, path: &Path) -> bool {
+    let path = key(path);
+    file == path || file.starts_with(&(path.clone() + "/")) || file.starts_with(&(path + "\\"))
+}
+
+fn rewrite_key(file: &str, from: &Path, to: &Path) -> String {
+    let from = key(from);
+    let to = key(to);
+    if file == from {
+        to
+    } else if let Some(rest) = file.strip_prefix(&(from.clone() + "/")) {
+        format!("{to}/{rest}")
+    } else if let Some(rest) = file.strip_prefix(&(from + "\\")) {
+        format!("{to}\\{rest}")
+    } else {
+        file.to_string()
+    }
 }
 
 /// Shift zero-based breakpoint lines when the buffer changes.
@@ -148,5 +191,23 @@ mod tests {
     fn deleting_a_line_moves_later_breakpoints_up() {
         let shifted = shift_lines(&[0, 3], "a\nb\nc\nd\n", "a\nc\nd\n");
         assert_eq!(shifted, vec![0, 2]);
+    }
+
+    #[test]
+    fn rename_and_delete_keep_breakpoints_with_the_file() {
+        let mut store = BreakpointStore::default();
+        let file = PathBuf::from("/proj/src/main.rg");
+        let other = PathBuf::from("/proj/src/lib.rg");
+        store.toggle(&file, 2);
+        store.toggle(&other, 1);
+        store.rename_path(Path::new("/proj/src"), Path::new("/proj/app"));
+        assert!(store.contains(Path::new("/proj/app/main.rg"), 2));
+        assert!(store.contains(Path::new("/proj/app/lib.rg"), 1));
+        assert!(!store.contains(&file, 2));
+        store.remove_path(Path::new("/proj/app/main.rg"));
+        assert!(!store.contains(Path::new("/proj/app/main.rg"), 2));
+        assert!(store.contains(Path::new("/proj/app/lib.rg"), 1));
+        store.clear_all();
+        assert!(store.files.is_empty());
     }
 }

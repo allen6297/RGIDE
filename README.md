@@ -15,7 +15,9 @@ Windows is the primary target. Linux and macOS are supported.
 - File-level `mod name;` declarations are not tinted
 - LSP diagnostics, completion, hover, and go-to-definition via `rosegold lsp`
 - Inline hints for parameter names and inferred types, from `rosegold lsp` when it answers and from the syntax tree otherwise. Turn them off in Settings. Hints are display-only and do not change the file or cursor positions
-- Gutter run button on `fn main`, click-to-toggle breakpoints that persist per file and follow line edits, and error or warning markers beside the git change markers
+- Gutter run button on `fn main`, click-to-toggle breakpoints that persist per file and follow line edits, and error or warning markers beside the git change markers. Marks and clicks follow the editor's laid-out rows, including while scrolling
+- Right-click menus on the explorer, tabs, editor, gutter, and terminal. Rename and delete keep open tabs, breakpoints, and the file tree in sync
+- Toolbar buttons, tabs, and other controls show hover and pressed feedback and use a pointer cursor. Disabled controls stay inactive
 - Debug with `rosegold dap`: continue, pause, step over, step in, step out, and stop. The Debug panel shows live output, the call stack, and variables. When the program waits on `io.read_line`, type the line in the Debug panel and press Enter
 - Format the current file
 - Run the current file in an integrated terminal so the program can read keyboard input
@@ -41,7 +43,7 @@ cargo run --release -- examples/sample
 
 Open `examples/sample/mods.rg` to see module tints. Open `examples/sample/ask.rg`, press Run, then type a name in the terminal and press Enter. Nested imports use folder modules (`import src.math.add` loads `src/math/add/lib.rg`).
 
-Debug starts `rosegold dap` from the configured compiler. Launch sends `program`, `cwd`, `args`, and `stopOnEntry`. Program output arrives as DAP `output` events. If the installed compiler has no `dap` command, RGIDE says so and does not start a session. Click the gutter beside a line to toggle a breakpoint, or press F9. Click the run mark on `fn main` to run the file.
+Debug starts `rosegold dap` from the configured compiler. Launch sends `program`, `cwd`, `args`, and `stopOnEntry`. Program output arrives as DAP `output` events. If the installed compiler has no `dap` command, RGIDE says so and does not start a session. Click the gutter beside a line to toggle a breakpoint, or press F9. Click the run mark on `fn main` to run the file. Right-click the explorer, a tab, the editor, the gutter, or the terminal for the matching actions.
 
 Run links a native binary with `rosegold llvm --link` when `clang` is available, then starts that program in the terminal. Native `print` flushes stdout, so prompts appear before input. `rosegold run` currently keeps interpreter output until the process exits; RGIDE falls back to that command if linking fails. Collapsed explorer folders stay collapsed across git refreshes, tab switches, and panel toggles. Drag a panel edge to resize it; hiding and showing the panel restores that size.
 
