@@ -201,6 +201,21 @@ impl LspClient {
         parse_definitions(result, text)
     }
 
+    pub fn inlay_hints(&self, path: &Path, text: &str) -> Result<Value, String> {
+        self.sync_document(path, text)?;
+        let end = offset_to_position(text, text.len());
+        self.request(
+            "textDocument/inlayHint",
+            json!({
+                "textDocument": { "uri": path_to_uri(path) },
+                "range": {
+                    "start": { "line": 0, "character": 0 },
+                    "end": { "line": end.line, "character": end.character }
+                }
+            }),
+        )
+    }
+
     pub fn format(&self, path: &Path, text: &str) -> Result<Option<String>, String> {
         self.sync_document(path, text)?;
         let result = self.request(
@@ -523,5 +538,36 @@ mod tests {
         assert!(saw_error, "invalid source should publish diagnostics");
         client.shutdown();
         assert!(!client.is_alive());
+    }
+
+    #[test]
+    fn lsp_inlay_hints_include_parameters_and_types() {
+        let Some(compiler) = compiler_path() else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("rgide-hints-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("hints.rg");
+        let text = "fn add(a: Int, b: Int): Int {\n    return a + b;\n}\nfn main(): Int {\n    var name = \"hi\";\n    var total = add(1, 2);\n    print(name);\n    print(total);\n    return 0;\n}\n";
+        std::fs::write(&path, text).unwrap();
+        let client = LspClient::start(&compiler, Some(&dir)).expect("start lsp");
+        let result = client.inlay_hints(&path, text).expect("inlay hints");
+        let hints = crate::hints::parse_lsp_hints(&result);
+        let labels: Vec<String> = hints
+            .iter()
+            .map(|hint| match &hint.label {
+                lsp_types::InlayHintLabel::String(label) => label.clone(),
+                _ => String::new(),
+            })
+            .collect();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        client.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            labels.iter().any(|label| label.contains("a:"))
+                && labels.iter().any(|label| label.starts_with(':')),
+            "expected parameter and type hints, got {labels:?} from {result}"
+        );
+        assert_eq!(text, saved);
     }
 }

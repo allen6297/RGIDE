@@ -58,6 +58,12 @@ pub struct Settings {
     pub explorer_width: u32,
     #[serde(default = "default_output_height")]
     pub output_height: u32,
+    /// Show parameter-name and inferred-type inlay hints.
+    #[serde(default = "default_true")]
+    pub show_inlay_hints: bool,
+    /// Optional debug adapter command. Empty means `<compiler> dap`.
+    #[serde(default)]
+    pub debug_adapter: Option<String>,
 }
 
 impl Default for Settings {
@@ -69,6 +75,8 @@ impl Default for Settings {
             show_output: true,
             explorer_width: DEFAULT_EXPLORER_WIDTH,
             output_height: DEFAULT_OUTPUT_HEIGHT,
+            show_inlay_hints: true,
+            debug_adapter: None,
         }
     }
 }

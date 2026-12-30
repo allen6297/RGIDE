@@ -35,6 +35,8 @@ fn main() {
                 KeyBinding::new("cmd-j", app::ToggleOutput, None),
                 KeyBinding::new("shift-alt-f", app::Format, None),
                 KeyBinding::new("f5", app::Run, None),
+                KeyBinding::new("f9", app::ToggleBreakpoint, None),
+                KeyBinding::new("ctrl-f5", app::Debug, None),
                 KeyBinding::new("ctrl-r", app::Run, None),
                 KeyBinding::new("cmd-r", app::Run, None),
                 KeyBinding::new("shift-f5", app::Stop, None),
