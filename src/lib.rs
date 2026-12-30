@@ -3,13 +3,16 @@
 pub mod app;
 pub mod compiler;
 pub mod file_tree;
+pub mod git;
 pub mod grammar;
 pub mod highlight;
 pub mod launch;
 pub mod lsp;
+pub mod mod_blocks;
 pub mod pos;
 pub mod run;
 pub mod settings;
+pub mod terminal;
 pub mod text;
 pub mod uri;
 pub mod workspace;
