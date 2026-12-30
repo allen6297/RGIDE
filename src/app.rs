@@ -2,12 +2,15 @@
 
 use crate::compiler::{self, CompilerLookup, fmt_command};
 use crate::file_tree::{self, FsNode};
+use crate::git::{self, FileStatus, GutterMark, RepoState};
 use crate::grammar::LANGUAGE_NAME;
 use crate::launch::Launch;
 use crate::lsp::client::{LspClient, diagnostic_char_range};
+use crate::mod_blocks::{self, DEFAULT_PALETTE};
 use crate::pos::lsp_to_char_position;
-use crate::run::{RunEvent, RunSession, run_cwd};
+use crate::run::run_cwd;
 use crate::settings::Settings;
+use crate::terminal::{TermEvent, TerminalSession};
 use crate::text::{read_normalized, write_with_ending};
 use crate::uri::{path_to_uri, uri_to_path};
 use crate::workspace::Workspace;
@@ -15,17 +18,22 @@ use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_component::Disableable;
 use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
 use gpui_component::highlighter::{Diagnostic as EditorDiagnostic, DiagnosticSeverity};
 use gpui_component::input::{
-    CompletionProvider, DefinitionProvider, Editor, EditorState, HoverProvider, InputEvent,
-    Position, Rope, TabSize,
+    CompletionProvider, DefinitionProvider, Editor, EditorState, GutterDecoration,
+    GutterDecorationCollection, HoverProvider, Input, InputEvent, InputState, LineDecoration,
+    LineDecorationCollection, LineDecorationProvider, Position, Rope, TabSize,
 };
 use gpui_component::list::ListItem;
-use gpui_component::resizable::{h_resizable, resizable_panel, v_resizable};
+use gpui_component::menu::{DropdownMenu as _, PopupMenu};
 use gpui_component::status_bar::StatusBar;
 use gpui_component::tree::{TreeItem, TreeState, tree};
 use gpui_component::{ActiveTheme, IconName, Root, Sizable, TitleBar, h_flex, v_flex};
 use lsp_types::{CompletionContext, CompletionResponse, Hover, LocationLink, ShowDocumentParams};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
@@ -35,24 +43,69 @@ actions!(
     [
         OpenFolder,
         OpenFile,
+        NewFile,
         Save,
+        SaveAll,
         Format,
         Run,
         Stop,
         Quit,
-        SetCompiler
+        SetCompiler,
+        ToggleExplorer,
+        ToggleOutput,
+        OpenSettings
     ]
 );
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BottomTab {
+    Terminal,
+    Git,
+}
+
+struct EditorChrome {
+    gutter: GutterDecorationCollection,
+    _lines: LineDecorationCollection,
+    colors: Rc<RefCell<HashMap<usize, u32>>>,
+}
+
+struct ModTint {
+    colors: Rc<RefCell<HashMap<usize, u32>>>,
+}
+
+impl LineDecorationProvider for ModTint {
+    fn line_decorations(&self, rows: Range<usize>, _cx: &App) -> Vec<LineDecoration> {
+        let map = self.colors.borrow();
+        rows.filter_map(|row| {
+            let hex = map.get(&row)?;
+            Some(LineDecoration::new(row).with_background(rgb(*hex).opacity(0.16).into()))
+        })
+        .collect()
+    }
+}
 
 pub struct RgideApp {
     workspace: Workspace,
     editors: Vec<Entity<EditorState>>,
+    chrome: Vec<EditorChrome>,
     tree_state: Entity<TreeState>,
     settings: Settings,
     compiler: CompilerLookup,
     lsp: Option<LspClient>,
-    output: String,
-    run: Option<RunSession>,
+    terminal: Option<TerminalSession>,
+    terminal_output: String,
+    terminal_running: bool,
+    git: RepoState,
+    git_input: Entity<InputState>,
+    term_input: Entity<InputState>,
+    color_picker: Entity<ColorPickerState>,
+    color_target: Option<String>,
+    bottom_tab: BottomTab,
+    show_explorer: bool,
+    show_output: bool,
+    explorer_gen: u64,
+    output_gen: u64,
+    settings_open: bool,
     status: String,
     poll_armed: bool,
     _subscriptions: Vec<Subscription>,
@@ -63,19 +116,57 @@ impl RgideApp {
         let settings = Settings::load();
         let compiler = compiler::find_compiler(settings.compiler_path.as_deref());
         let tree_state = cx.new(|cx| TreeState::new(cx));
+        let git_input = cx.new(|cx| InputState::new(window, cx).placeholder("Commit message"));
+        let term_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Type input and press Enter"));
+        let color_picker = cx.new(|cx| ColorPickerState::new(window, cx));
+        let show_explorer = settings.show_explorer;
+        let show_output = settings.show_output;
         let mut app = Self {
             workspace: Workspace::default(),
             editors: Vec::new(),
+            chrome: Vec::new(),
             tree_state,
             settings,
             compiler,
             lsp: None,
-            output: String::new(),
-            run: None,
+            terminal: None,
+            terminal_output: String::new(),
+            terminal_running: false,
+            git: RepoState::NotARepo,
+            git_input: git_input.clone(),
+            term_input: term_input.clone(),
+            color_picker: color_picker.clone(),
+            color_target: None,
+            bottom_tab: BottomTab::Terminal,
+            show_explorer,
+            show_output,
+            explorer_gen: 0,
+            output_gen: 0,
+            settings_open: false,
             status: "Ready".into(),
             poll_armed: false,
             _subscriptions: Vec::new(),
         };
+
+        let term_sub = cx.subscribe_in(&term_input, window, {
+            move |this, state, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.send_terminal_line(state.clone(), window, cx);
+                }
+            }
+        });
+        app._subscriptions.push(term_sub);
+
+        let color_sub = cx.subscribe(&color_picker, {
+            move |this, _picker, event: &ColorPickerEvent, cx| {
+                if let ColorPickerEvent::Change(Some(color)) = event {
+                    this.apply_picked_color(*color, cx);
+                }
+            }
+        });
+        app._subscriptions.push(color_sub);
+
         app.refresh_compiler_status();
         if let Some(folder) = launch.folder.clone() {
             app.open_folder_path(folder, window, cx);
@@ -86,6 +177,7 @@ impl RgideApp {
         if app.lsp.is_none() {
             app.start_lsp(cx);
         }
+        app.refresh_git(cx);
         app
     }
 
@@ -170,12 +262,29 @@ impl RgideApp {
     fn open_folder_path(&mut self, folder: PathBuf, _window: &mut Window, cx: &mut Context<Self>) {
         let folder = absolutize(folder);
         self.workspace.open_folder(folder.clone());
-        let items = tree_items(&file_tree::scan_folder(&folder));
+        self.reload_tree(cx);
+        self.start_lsp(cx);
+        self.refresh_git(cx);
+        cx.notify();
+    }
+
+    fn reload_tree(&mut self, cx: &mut Context<Self>) {
+        let Some(folder) = self.workspace.root.clone() else {
+            return;
+        };
+        let items = tree_items(&file_tree::scan_folder(&folder), &self.git, &folder);
         self.tree_state.update(cx, |state, cx| {
             state.set_items(items, cx);
         });
-        self.start_lsp(cx);
-        cx.notify();
+    }
+
+    fn refresh_git(&mut self, cx: &mut Context<Self>) {
+        self.git = match self.workspace.root.as_deref() {
+            Some(root) => git::inspect(root),
+            None => RepoState::NotARepo,
+        };
+        self.reload_tree(cx);
+        self.refresh_active_decorations(cx);
     }
 
     fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
@@ -188,17 +297,16 @@ impl RgideApp {
                 return;
             }
         };
-        if self.workspace.root.is_none() {
-            if let Some(parent) = path.parent() {
-                self.open_folder_path(parent.to_path_buf(), window, cx);
-            }
+        if self.workspace.root.is_none()
+            && let Some(parent) = path.parent()
+        {
+            self.open_folder_path(parent.to_path_buf(), window, cx);
         }
         let ix = self
             .workspace
             .open_file_with_ending(path.clone(), text.clone(), line_ending);
         if ix >= self.editors.len() {
             let editor = self.make_editor(path.clone(), text, window, cx);
-            // The editor may normalize the buffer; treat that as the clean baseline.
             let value = editor.read(cx).value().to_string();
             if let Some(tab) = self.workspace.tabs.get_mut(ix) {
                 tab.saved_text = value.clone();
@@ -207,11 +315,12 @@ impl RgideApp {
             self.editors.push(editor);
         }
         self.workspace.active = Some(ix);
-        if let Some(lsp) = &self.lsp {
-            if let Some(tab) = self.workspace.tabs.get(ix) {
-                let _ = lsp.sync_document(&tab.path, &tab.current_text);
-            }
+        if let Some(lsp) = &self.lsp
+            && let Some(tab) = self.workspace.tabs.get(ix)
+        {
+            let _ = lsp.sync_document(&tab.path, &tab.current_text);
         }
+        self.refresh_chrome(ix, cx);
         cx.notify();
     }
 
@@ -240,6 +349,23 @@ impl RgideApp {
                 .default_value(text)
         });
 
+        let colors = Rc::new(RefCell::new(HashMap::new()));
+        let chrome = editor.update(cx, |state, cx| {
+            let gutter = state.create_gutter_decorations_collection(Vec::new(), cx);
+            let lines = state.create_line_decorations_collection(
+                Rc::new(ModTint {
+                    colors: colors.clone(),
+                }),
+                cx,
+            );
+            EditorChrome {
+                gutter,
+                _lines: lines,
+                colors,
+            }
+        });
+        self.chrome.push(chrome);
+
         self.attach_lsp_to_editor(&editor, path.clone(), cx);
 
         let path_for_sub = path.clone();
@@ -260,11 +386,64 @@ impl RgideApp {
                 if let Some(lsp) = &this.lsp {
                     let _ = lsp.sync_document(&path_for_sub, &value);
                 }
+                if let Some(ix) = this
+                    .workspace
+                    .tabs
+                    .iter()
+                    .position(|tab| tab.path == path_for_sub)
+                {
+                    this.refresh_chrome(ix, cx);
+                }
                 cx.notify();
             }
         });
         self._subscriptions.push(subscription);
         editor
+    }
+
+    fn refresh_chrome(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(tab) = self.workspace.tabs.get(ix) else {
+            return;
+        };
+        let Some(chrome) = self.chrome.get(ix) else {
+            return;
+        };
+        let text = tab.current_text.clone();
+        let path = tab.path.clone();
+        if file_tree::is_rosegold_file(&path) {
+            let rows = mod_blocks::row_colors(&text, &self.settings);
+            let mut map = chrome.colors.borrow_mut();
+            map.clear();
+            for (row, hex) in rows {
+                if let Some(value) = mod_blocks::rgb_u32(&hex) {
+                    map.insert(row, value);
+                }
+            }
+        } else {
+            chrome.colors.borrow_mut().clear();
+        }
+
+        let marks = match &self.git {
+            RepoState::Ready { root, .. } => {
+                if let Some(rel) = git::relative_key(root, &path) {
+                    git::gutter_marks_for_file(root, &rel, &text)
+                } else {
+                    Vec::new()
+                }
+            }
+            _ => Vec::new(),
+        };
+        let decorations = gutter_decorations(&text, &marks);
+        chrome.gutter.set(decorations, cx);
+    }
+
+    fn refresh_active_decorations(&mut self, cx: &mut Context<Self>) {
+        if let Some(ix) = self.workspace.active {
+            self.refresh_chrome(ix, cx);
+        }
+        for ix in 0..self.workspace.tabs.len() {
+            self.refresh_chrome(ix, cx);
+        }
     }
 
     fn active_editor(&self) -> Option<Entity<EditorState>> {
@@ -273,12 +452,9 @@ impl RgideApp {
             .and_then(|ix| self.editors.get(ix).cloned())
     }
 
-    fn save_active(&mut self, cx: &mut Context<Self>) {
-        let Some(ix) = self.workspace.active else {
-            return;
-        };
+    fn save_index(&mut self, ix: usize, cx: &mut Context<Self>) -> bool {
         let Some(editor) = self.editors.get(ix) else {
-            return;
+            return false;
         };
         let text = editor.read(cx).value().to_string();
         let path = self.workspace.tabs[ix].path.clone();
@@ -287,10 +463,36 @@ impl RgideApp {
             Ok(()) => {
                 self.workspace.tabs[ix].current_text = text;
                 self.workspace.tabs[ix].mark_saved();
-                self.status = format!("Saved {}", path.display());
+                true
             }
-            Err(err) => self.status = format!("Save failed: {err}"),
+            Err(err) => {
+                self.status = format!("Save failed: {err}");
+                false
+            }
         }
+    }
+
+    fn save_active(&mut self, cx: &mut Context<Self>) {
+        let Some(ix) = self.workspace.active else {
+            return;
+        };
+        if self.save_index(ix, cx) {
+            let path = self.workspace.tabs[ix].path.clone();
+            self.status = format!("Saved {}", path.display());
+            self.refresh_git(cx);
+        }
+        cx.notify();
+    }
+
+    fn save_all(&mut self, cx: &mut Context<Self>) {
+        let mut saved = 0usize;
+        for ix in 0..self.workspace.tabs.len() {
+            if self.workspace.tabs[ix].dirty() && self.save_index(ix, cx) {
+                saved += 1;
+            }
+        }
+        self.status = format!("Saved {saved} file(s)");
+        self.refresh_git(cx);
         cx.notify();
     }
 
@@ -336,11 +538,12 @@ impl RgideApp {
         }
         self.save_active(cx);
         self.status = format!("Formatted {}", path.display());
+        self.refresh_chrome(ix, cx);
         cx.notify();
     }
 
     fn run_active(&mut self, cx: &mut Context<Self>) {
-        if self.run.is_some() {
+        if self.terminal_running {
             self.status = "A program is already running".into();
             cx.notify();
             return;
@@ -367,10 +570,16 @@ impl RgideApp {
             return;
         }
         let cwd = run_cwd(&path, self.workspace.root.as_ref());
-        match RunSession::start(&found.path, &path, Some(&cwd)) {
+        self.stop_terminal();
+        let file = path.to_string_lossy().to_string();
+        match TerminalSession::spawn_program(&found.path, &["run", &file], Some(&cwd)) {
             Ok(session) => {
-                self.output = format!("$ {} run {}\n", found.path.display(), path.display());
-                self.run = Some(session);
+                self.terminal_output =
+                    format!("$ {} run {}\n", found.path.display(), path.display());
+                self.terminal = Some(session);
+                self.terminal_running = true;
+                self.show_output = true;
+                self.bottom_tab = BottomTab::Terminal;
                 self.status = "Running…".into();
             }
             Err(err) => self.status = err,
@@ -378,33 +587,79 @@ impl RgideApp {
         cx.notify();
     }
 
+    fn start_shell(&mut self, cx: &mut Context<Self>) {
+        if self.terminal_running {
+            return;
+        }
+        let cwd = self.workspace.root.clone();
+        match TerminalSession::spawn_shell(cwd.as_deref()) {
+            Ok(session) => {
+                self.terminal_output
+                    .push_str(&format!("[{}]\n", crate::terminal::default_shell_label()));
+                self.terminal = Some(session);
+                self.terminal_running = true;
+                self.status = "Terminal ready".into();
+            }
+            Err(err) => self.status = err,
+        }
+        cx.notify();
+    }
+
     fn stop_run(&mut self, cx: &mut Context<Self>) {
-        if let Some(session) = &self.run {
-            session.stop();
-            self.output.push_str("\n[stopped]\n");
+        if self.terminal_running {
+            self.stop_terminal();
+            self.terminal_output.push_str("\n[stopped]\n");
             self.status = "Stopped".into();
         }
         cx.notify();
     }
 
+    fn stop_terminal(&mut self) {
+        if let Some(session) = self.terminal.take() {
+            session.stop();
+        }
+        self.terminal_running = false;
+    }
+
+    fn send_terminal_line(
+        &mut self,
+        state: Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let line = state.read(cx).value().to_string();
+        if !self.terminal_running {
+            self.start_shell(cx);
+        }
+        if let Some(session) = &self.terminal {
+            if let Err(err) = session.write_line(&line) {
+                self.status = err;
+            } else {
+                self.terminal_output.push_str(&format!("> {line}\n"));
+            }
+        }
+        state.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+        });
+        cx.notify();
+    }
+
     fn poll_background(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(session) = &self.run {
+        if let Some(session) = &self.terminal {
             let mut finished = false;
             while let Ok(event) = session.events.try_recv() {
                 match event {
-                    RunEvent::Line(line) => {
-                        self.output.push_str(&line);
-                        self.output.push('\n');
-                    }
-                    RunEvent::Finished { code } => {
-                        self.output
+                    TermEvent::Output(text) => self.terminal_output.push_str(&text),
+                    TermEvent::Finished { code } => {
+                        self.terminal_output
                             .push_str(&format!("\n[exit {}]\n", code.unwrap_or(-1)));
                         finished = true;
                     }
                 }
             }
             if finished {
-                self.run = None;
+                self.terminal = None;
+                self.terminal_running = false;
                 self.status = "Ready".into();
             }
         }
@@ -450,17 +705,18 @@ impl RgideApp {
             }
         }
 
-        if self.run.is_some() {
+        if self.terminal_running {
             window.request_animation_frame();
         } else if !self.poll_armed {
             self.poll_armed = true;
             cx.spawn_in(window, async move |this, window| {
                 window
                     .background_executor()
-                    .timer(Duration::from_millis(250))
+                    .timer(Duration::from_millis(400))
                     .await;
                 this.update(window, |this, cx| {
                     this.poll_armed = false;
+                    this.refresh_git(cx);
                     cx.notify();
                 })
                 .ok();
@@ -507,6 +763,34 @@ impl RgideApp {
         .detach();
     }
 
+    fn prompt_new_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let directory = self
+            .workspace
+            .root
+            .clone()
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let rx = cx.prompt_for_new_path(&directory, Some("untitled.rg"));
+        let view = cx.entity();
+        cx.spawn_in(window, async move |_, window| {
+            let path = rx.await.ok()?.ok()??;
+            window
+                .update(|window, cx| {
+                    view.update(cx, |this, cx| {
+                        if let Err(err) = std::fs::write(&path, "") {
+                            this.status = format!("Could not create {}: {err}", path.display());
+                            cx.notify();
+                            return;
+                        }
+                        this.open_path(path, window, cx);
+                        this.reload_tree(cx);
+                    });
+                })
+                .ok()
+        })
+        .detach();
+    }
+
     fn prompt_compiler(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -546,6 +830,9 @@ impl RgideApp {
         if ix < self.editors.len() {
             self.editors.remove(ix);
         }
+        if ix < self.chrome.len() {
+            self.chrome.remove(ix);
+        }
         cx.notify();
     }
 
@@ -569,6 +856,102 @@ impl RgideApp {
                 state.set_cursor_position(Position::new(line, character), window, cx);
             });
         }
+    }
+
+    fn toggle_explorer(&mut self, cx: &mut Context<Self>) {
+        self.show_explorer = !self.show_explorer;
+        self.explorer_gen += 1;
+        self.settings.show_explorer = self.show_explorer;
+        let _ = self.settings.save();
+        cx.notify();
+    }
+
+    fn toggle_output(&mut self, cx: &mut Context<Self>) {
+        self.show_output = !self.show_output;
+        self.output_gen += 1;
+        self.settings.show_output = self.show_output;
+        let _ = self.settings.save();
+        cx.notify();
+    }
+
+    fn persist_settings(&mut self) {
+        let _ = self.settings.save();
+    }
+
+    fn apply_picked_color(&mut self, color: Hsla, cx: &mut Context<Self>) {
+        let Some(name) = self.color_target.clone() else {
+            return;
+        };
+        let rgba = Rgba::from(color);
+        let hex = format!(
+            "#{:02x}{:02x}{:02x}",
+            (rgba.r * 255.0).round() as u8,
+            (rgba.g * 255.0).round() as u8,
+            (rgba.b * 255.0).round() as u8
+        );
+        self.settings.set_module_color(&name, &hex);
+        self.persist_settings();
+        self.refresh_active_decorations(cx);
+        cx.notify();
+    }
+
+    fn assign_preset(&mut self, name: String, hex: &str, cx: &mut Context<Self>) {
+        self.settings.set_module_color(&name, hex);
+        self.persist_settings();
+        self.refresh_active_decorations(cx);
+        cx.notify();
+    }
+
+    fn git_stage(&mut self, rel: String, cx: &mut Context<Self>) {
+        if let RepoState::Ready { root, .. } = &self.git {
+            if let Err(err) = git::stage(root, &rel) {
+                self.status = err;
+            } else {
+                self.status = format!("Staged {rel}");
+            }
+        }
+        self.refresh_git(cx);
+        cx.notify();
+    }
+
+    fn git_unstage(&mut self, rel: String, cx: &mut Context<Self>) {
+        if let RepoState::Ready { root, .. } = &self.git {
+            if let Err(err) = git::unstage(root, &rel) {
+                self.status = err;
+            } else {
+                self.status = format!("Unstaged {rel}");
+            }
+        }
+        self.refresh_git(cx);
+        cx.notify();
+    }
+
+    fn git_stage_all(&mut self, cx: &mut Context<Self>) {
+        if let RepoState::Ready { root, .. } = &self.git {
+            if let Err(err) = git::stage_all(root) {
+                self.status = err;
+            } else {
+                self.status = "Staged all changes".into();
+            }
+        }
+        self.refresh_git(cx);
+        cx.notify();
+    }
+
+    fn git_commit(&mut self, cx: &mut Context<Self>) {
+        let message = self.git_input.read(cx).value().to_string();
+        if let RepoState::Ready { root, .. } = &self.git {
+            match git::commit(root, &message) {
+                Ok(sha) => {
+                    self.status = format!("Committed {sha}");
+                }
+                Err(err) => self.status = err,
+            }
+        } else {
+            self.status = self.git.branch_label();
+        }
+        self.refresh_git(cx);
+        cx.notify();
     }
 }
 
@@ -664,18 +1047,75 @@ fn absolutize(path: PathBuf) -> PathBuf {
     dunce::canonicalize(&joined).unwrap_or(joined)
 }
 
-fn tree_items(node: &FsNode) -> Vec<TreeItem> {
-    node.children.iter().map(node_to_item).collect()
+fn tree_items(node: &FsNode, git: &RepoState, root: &std::path::Path) -> Vec<TreeItem> {
+    node.children
+        .iter()
+        .map(|child| node_to_item(child, git, root))
+        .collect()
 }
 
-fn node_to_item(node: &FsNode) -> TreeItem {
+fn node_to_item(node: &FsNode, git: &RepoState, root: &std::path::Path) -> TreeItem {
     let id = node.path.to_string_lossy().to_string();
+    let mut label = node.name.clone();
+    if !node.is_dir
+        && let Some(status) = git.status_for(root, &node.path)
+    {
+        label = format!("{}  {}", node.name, status.label());
+    }
     if node.is_dir {
-        TreeItem::new(id, node.name.clone())
+        TreeItem::new(id, label)
             .folder(true)
-            .children(node.children.iter().map(node_to_item).collect::<Vec<_>>())
+            .expanded(true)
+            .children(
+                node.children
+                    .iter()
+                    .map(|child| node_to_item(child, git, root))
+                    .collect::<Vec<_>>(),
+            )
     } else {
-        TreeItem::new(id, node.name.clone())
+        TreeItem::new(id, label)
+    }
+}
+
+fn gutter_decorations(text: &str, marks: &[(usize, GutterMark)]) -> Vec<GutterDecoration> {
+    marks
+        .iter()
+        .filter_map(|(row, mark)| {
+            let range = line_byte_range(text, *row)?;
+            let color = match mark {
+                GutterMark::Added => rgb(0x22c55e),
+                GutterMark::Modified => rgb(0x3b82f6),
+                GutterMark::Deleted => rgb(0xef4444),
+            };
+            Some(GutterDecoration::new(range).with_color(color.into()))
+        })
+        .collect()
+}
+
+fn line_byte_range(text: &str, row: usize) -> Option<Range<usize>> {
+    let mut start = 0usize;
+    for (ix, line) in text.split_inclusive('\n').enumerate() {
+        let end = start + line.len();
+        if ix == row {
+            return Some(start..end.max(start + 1).min(text.len().max(start)));
+        }
+        start = end;
+    }
+    if row == 0 && text.is_empty() {
+        return Some(0..0);
+    }
+    if row == text.lines().count() && !text.is_empty() {
+        let last = text.len().saturating_sub(1);
+        return Some(last..text.len());
+    }
+    None
+}
+
+fn status_color(status: FileStatus) -> Hsla {
+    match status {
+        FileStatus::Untracked | FileStatus::Added => rgb(0x22c55e).into(),
+        FileStatus::Modified | FileStatus::Staged | FileStatus::Renamed => rgb(0xeab308).into(),
+        FileStatus::Deleted | FileStatus::Conflict => rgb(0xef4444).into(),
     }
 }
 
@@ -684,15 +1124,17 @@ impl Render for RgideApp {
         self.poll_background(window, cx);
 
         let compiler_ok = matches!(self.compiler, CompilerLookup::Found(_));
-        let running = self.run.is_some();
+        let running = self.terminal_running;
         let title = self
             .workspace
             .active_tab()
             .map(|tab| format!("RGIDE — {}", tab.title()))
             .unwrap_or_else(|| "RGIDE".into());
+        let branch = self.git.branch_label();
 
         v_flex()
             .id("rgide")
+            .relative()
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
@@ -702,13 +1144,23 @@ impl Render for RgideApp {
             .on_action(
                 cx.listener(|this, _: &OpenFile, window, cx| this.prompt_open_file(window, cx)),
             )
+            .on_action(
+                cx.listener(|this, _: &NewFile, window, cx| this.prompt_new_file(window, cx)),
+            )
             .on_action(cx.listener(|this, _: &Save, _, cx| this.save_active(cx)))
+            .on_action(cx.listener(|this, _: &SaveAll, _, cx| this.save_all(cx)))
             .on_action(cx.listener(|this, _: &Format, window, cx| this.format_active(window, cx)))
             .on_action(cx.listener(|this, _: &Run, _, cx| this.run_active(cx)))
             .on_action(cx.listener(|this, _: &Stop, _, cx| this.stop_run(cx)))
             .on_action(
                 cx.listener(|this, _: &SetCompiler, window, cx| this.prompt_compiler(window, cx)),
             )
+            .on_action(cx.listener(|this, _: &ToggleExplorer, _, cx| this.toggle_explorer(cx)))
+            .on_action(cx.listener(|this, _: &ToggleOutput, _, cx| this.toggle_output(cx)))
+            .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
+                this.settings_open = true;
+                cx.notify();
+            }))
             .on_action(|_: &Quit, _, cx| cx.quit())
             .child(
                 TitleBar::new().child(
@@ -717,70 +1169,7 @@ impl Render for RgideApp {
                         .px_2()
                         .justify_between()
                         .child(div().text_sm().child(title))
-                        .child(
-                            h_flex()
-                                .gap_1()
-                                .child(
-                                    Button::new("open-folder")
-                                        .ghost()
-                                        .small()
-                                        .label("Open Folder")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.prompt_open_folder(window, cx)
-                                        })),
-                                )
-                                .child(
-                                    Button::new("open-file")
-                                        .ghost()
-                                        .small()
-                                        .label("Open File")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.prompt_open_file(window, cx)
-                                        })),
-                                )
-                                .child(
-                                    Button::new("save").ghost().small().label("Save").on_click(
-                                        cx.listener(|this, _, _, cx| this.save_active(cx)),
-                                    ),
-                                )
-                                .child(
-                                    Button::new("format")
-                                        .ghost()
-                                        .small()
-                                        .label("Format")
-                                        .disabled(!compiler_ok)
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.format_active(window, cx)
-                                        })),
-                                )
-                                .child(
-                                    Button::new("run")
-                                        .primary()
-                                        .small()
-                                        .label("Run")
-                                        .disabled(!compiler_ok || running)
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| this.run_active(cx)),
-                                        ),
-                                )
-                                .child(
-                                    Button::new("stop")
-                                        .danger()
-                                        .small()
-                                        .label("Stop")
-                                        .disabled(!running)
-                                        .on_click(cx.listener(|this, _, _, cx| this.stop_run(cx))),
-                                )
-                                .child(
-                                    Button::new("compiler")
-                                        .ghost()
-                                        .small()
-                                        .label("Compiler…")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.prompt_compiler(window, cx)
-                                        })),
-                                ),
-                        ),
+                        .child(self.render_toolbar(compiler_ok, running, cx)),
                 ),
             )
             .when(!compiler_ok, |this| {
@@ -798,28 +1187,28 @@ impl Render for RgideApp {
                 )
             })
             .child(
-                v_resizable("main")
+                v_flex()
+                    .flex_1()
                     .child(
-                        resizable_panel().child(
-                            h_resizable("editor-row")
-                                .child(
-                                    resizable_panel()
-                                        .size(px(240.))
-                                        .child(self.render_sidebar(cx)),
-                                )
-                                .child(resizable_panel().child(self.render_center(cx))),
-                        ),
+                        h_flex()
+                            .flex_1()
+                            .child(self.render_explorer_slot(cx))
+                            .child(div().flex_1().h_full().child(self.render_center(cx))),
                     )
-                    .child(
-                        resizable_panel()
-                            .size(px(180.))
-                            .child(self.render_output(cx)),
-                    ),
+                    .child(self.render_output_slot(cx)),
             )
+            .when(self.settings_open, |this| {
+                this.child(self.render_settings_overlay(cx))
+            })
             .child(
                 StatusBar::new()
                     .left(div().text_xs().child(self.status.clone()))
-                    .right(div().text_xs().child(self.cursor_label(cx))),
+                    .right(
+                        h_flex()
+                            .gap_3()
+                            .child(div().text_xs().child(branch))
+                            .child(div().text_xs().child(self.cursor_label(cx))),
+                    ),
             )
     }
 }
@@ -833,10 +1222,166 @@ impl RgideApp {
         format!("{}:{}", pos.line + 1, pos.character + 1)
     }
 
+    fn render_toolbar(
+        &self,
+        compiler_ok: bool,
+        running: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        h_flex()
+            .gap_1()
+            .child(
+                Button::new("menu")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Menu)
+                    .tooltip("Menu")
+                    .dropdown_menu(|menu: PopupMenu, _, _| {
+                        menu.menu_with_icon("New File", IconName::Plus, Box::new(NewFile))
+                            .menu_with_icon("Save All", IconName::Check, Box::new(SaveAll))
+                            .separator()
+                            .menu_with_icon("Settings", IconName::Settings, Box::new(OpenSettings))
+                    }),
+            )
+            .child(
+                Button::new("open-folder")
+                    .ghost()
+                    .small()
+                    .icon(IconName::FolderOpen)
+                    .tooltip("Open Folder")
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.prompt_open_folder(window, cx)),
+                    ),
+            )
+            .child(
+                Button::new("open-file")
+                    .ghost()
+                    .small()
+                    .icon(IconName::File)
+                    .tooltip("Open File")
+                    .on_click(cx.listener(|this, _, window, cx| this.prompt_open_file(window, cx))),
+            )
+            .child(
+                Button::new("save")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Check)
+                    .tooltip("Save")
+                    .on_click(cx.listener(|this, _, _, cx| this.save_active(cx))),
+            )
+            .child(
+                Button::new("format")
+                    .ghost()
+                    .small()
+                    .label("Format")
+                    .disabled(!compiler_ok)
+                    .on_click(cx.listener(|this, _, window, cx| this.format_active(window, cx))),
+            )
+            .child(
+                Button::new("run")
+                    .primary()
+                    .small()
+                    .icon(IconName::Play)
+                    .tooltip("Run")
+                    .disabled(!compiler_ok || running)
+                    .on_click(cx.listener(|this, _, _, cx| this.run_active(cx))),
+            )
+            .child(
+                Button::new("stop")
+                    .danger()
+                    .small()
+                    .icon(IconName::Square)
+                    .tooltip("Stop")
+                    .disabled(!running)
+                    .on_click(cx.listener(|this, _, _, cx| this.stop_run(cx))),
+            )
+            .child(
+                Button::new("toggle-explorer")
+                    .ghost()
+                    .small()
+                    .icon(if self.show_explorer {
+                        IconName::PanelLeftClose
+                    } else {
+                        IconName::PanelLeftOpen
+                    })
+                    .tooltip("Toggle explorer")
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_explorer(cx))),
+            )
+            .child(
+                Button::new("toggle-output")
+                    .ghost()
+                    .small()
+                    .icon(if self.show_output {
+                        IconName::PanelBottom
+                    } else {
+                        IconName::PanelBottomOpen
+                    })
+                    .tooltip("Toggle output")
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_output(cx))),
+            )
+            .child(
+                Button::new("compiler")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Settings2)
+                    .tooltip("Compiler…")
+                    .on_click(cx.listener(|this, _, window, cx| this.prompt_compiler(window, cx))),
+            )
+    }
+
+    fn render_explorer_slot(&self, cx: &mut Context<Self>) -> AnyElement {
+        let show = self.show_explorer;
+        let panel = div()
+            .id("explorer-slot")
+            .h_full()
+            .overflow_hidden()
+            .child(self.render_sidebar(cx));
+        if self.explorer_gen == 0 {
+            panel.w(px(if show { 260. } else { 0. })).into_any_element()
+        } else {
+            panel
+                .with_animation(
+                    ("explorer", self.explorer_gen),
+                    Animation::new(Duration::from_millis(180)).with_easing(ease_in_out),
+                    move |el, t| {
+                        let width = if show { 260. * t } else { 260. * (1.0 - t) };
+                        el.w(px(width))
+                    },
+                )
+                .into_any_element()
+        }
+    }
+
+    fn render_output_slot(&self, cx: &mut Context<Self>) -> AnyElement {
+        let show = self.show_output;
+        let panel = div()
+            .id("output-slot")
+            .w_full()
+            .overflow_hidden()
+            .child(self.render_bottom(cx));
+        if self.output_gen == 0 {
+            panel.h(px(if show { 220. } else { 0. })).into_any_element()
+        } else {
+            panel
+                .with_animation(
+                    ("output", self.output_gen),
+                    Animation::new(Duration::from_millis(180)).with_easing(ease_in_out),
+                    move |el, t| {
+                        let height = if show { 220. * t } else { 220. * (1.0 - t) };
+                        el.h(px(height))
+                    },
+                )
+                .into_any_element()
+        }
+    }
+
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let view = cx.entity();
+        let git = self.git.clone();
+        let root = self.workspace.root.clone();
         v_flex()
-            .size_full()
+            .w(px(260.))
+            .h_full()
             .bg(cx.theme().sidebar)
             .text_color(cx.theme().sidebar_foreground)
             .child(
@@ -866,13 +1411,32 @@ impl RgideApp {
                             } else {
                                 IconName::Folder
                             };
+                            let chevron = if entry.is_folder() {
+                                if entry.is_expanded() {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                }
+                            } else {
+                                IconName::Dash
+                            };
+                            let path = PathBuf::from(item.id.as_str());
+                            let color = root
+                                .as_ref()
+                                .and_then(|root| git.status_for(root, &path).map(status_color));
                             ListItem::new(ix)
                                 .w_full()
                                 .rounded(cx.theme().radius)
                                 .py_0p5()
                                 .px_2()
-                                .pl(px(16.) * entry.depth() + px(8.))
-                                .child(h_flex().gap_2().child(icon).child(item.label.clone()))
+                                .pl(px(12.) * entry.depth() + px(6.))
+                                .child(
+                                    h_flex().gap_1().child(chevron).child(icon).child(
+                                        div()
+                                            .when_some(color, |this, color| this.text_color(color))
+                                            .child(item.label.clone()),
+                                    ),
+                                )
                                 .on_click(cx.listener({
                                     let item = item.clone();
                                     move |this, _, window, cx| {
@@ -919,10 +1483,12 @@ impl RgideApp {
                     .when(active, |this| this.bg(cx.theme().tab_active))
                     .child(div().text_sm().child(tab.title()))
                     .child(
-                        div()
-                            .id(("close", ix))
-                            .text_xs()
-                            .child("×")
+                        Button::new(("close", ix))
+                            .ghost()
+                            .small()
+                            .compact()
+                            .icon(IconName::Close)
+                            .tooltip("Close tab")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.close_tab(ix, cx);
@@ -958,24 +1524,267 @@ impl RgideApp {
         }
     }
 
-    fn render_output(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_bottom(&self, cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()
-            .size_full()
+            .w_full()
+            .h(px(220.))
             .bg(cx.theme().muted)
-            .child(div().px_2().py_1().text_xs().child(if self.run.is_some() {
-                "Output (running)"
-            } else {
-                "Output"
-            }))
+            .child(
+                h_flex()
+                    .px_2()
+                    .py_1()
+                    .gap_1()
+                    .child(
+                        Button::new("tab-terminal")
+                            .ghost()
+                            .small()
+                            .icon(IconName::SquareTerminal)
+                            .label("Terminal")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.bottom_tab = BottomTab::Terminal;
+                                if !this.terminal_running {
+                                    this.start_shell(cx);
+                                } else {
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new("tab-git")
+                            .ghost()
+                            .small()
+                            .label("Source Control")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.bottom_tab = BottomTab::Git;
+                                this.refresh_git(cx);
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(match self.bottom_tab {
+                BottomTab::Terminal => self.render_terminal(cx).into_any_element(),
+                BottomTab::Git => self.render_git(cx).into_any_element(),
+            })
+    }
+
+    fn render_terminal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex()
+            .flex_1()
             .child(
                 div()
-                    .id("output")
+                    .id("terminal-output")
                     .flex_1()
                     .px_2()
                     .overflow_y_scroll()
                     .font_family(cx.theme().mono_font_family.clone())
                     .text_sm()
-                    .child(self.output.clone()),
+                    .child(if self.terminal_output.is_empty() {
+                        "Run a program or type a command. Keyboard input goes to the process."
+                            .into()
+                    } else {
+                        self.terminal_output.clone()
+                    }),
+            )
+            .child(
+                h_flex()
+                    .px_2()
+                    .py_1()
+                    .gap_1()
+                    .child(div().text_sm().child(">"))
+                    .child(div().flex_1().child(Input::new(&self.term_input).small())),
+            )
+    }
+
+    fn render_git(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        match &self.git {
+            RepoState::GitMissing => div()
+                .p_2()
+                .text_sm()
+                .child("Git is not installed or not on PATH.")
+                .into_any_element(),
+            RepoState::NotARepo => div()
+                .p_2()
+                .text_sm()
+                .child("This folder is not a git repository.")
+                .into_any_element(),
+            RepoState::Ready {
+                branch,
+                staged,
+                unstaged,
+                files,
+                ..
+            } => {
+                let mut body = v_flex()
+                    .id("git-changes")
+                    .flex_1()
+                    .px_2()
+                    .gap_1()
+                    .overflow_y_scroll();
+                body = body.child(div().text_xs().child(format!("Branch: {branch}")));
+                body = body.child(div().text_xs().child("Staged"));
+                if staged.is_empty() {
+                    body = body.child(div().text_xs().child("None"));
+                }
+                for (ix, path) in staged.iter().enumerate() {
+                    let rel = path.clone();
+                    body = body.child(
+                        h_flex()
+                            .gap_2()
+                            .child(div().text_sm().child(path.clone()))
+                            .child(
+                                Button::new(("unstage", ix))
+                                    .ghost()
+                                    .small()
+                                    .label("Unstage")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.git_unstage(rel.clone(), cx)
+                                    })),
+                            ),
+                    );
+                }
+                body = body.child(div().text_xs().child("Changes"));
+                if unstaged.is_empty() {
+                    body = body.child(div().text_xs().child("None"));
+                }
+                for (ix, path) in unstaged.iter().enumerate() {
+                    let rel = path.clone();
+                    let mark = files.get(path).map(|s| s.label()).unwrap_or("M");
+                    body = body.child(
+                        h_flex()
+                            .gap_2()
+                            .child(div().text_sm().child(format!("{mark}  {path}")))
+                            .child(
+                                Button::new(("stage", ix))
+                                    .ghost()
+                                    .small()
+                                    .label("Stage")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.git_stage(rel.clone(), cx)
+                                    })),
+                            ),
+                    );
+                }
+                v_flex()
+                    .flex_1()
+                    .child(body)
+                    .child(
+                        h_flex()
+                            .px_2()
+                            .py_1()
+                            .gap_1()
+                            .child(div().flex_1().child(Input::new(&self.git_input).small()))
+                            .child(
+                                Button::new("stage-all")
+                                    .ghost()
+                                    .small()
+                                    .label("Stage All")
+                                    .on_click(cx.listener(|this, _, _, cx| this.git_stage_all(cx))),
+                            )
+                            .child(
+                                Button::new("commit")
+                                    .primary()
+                                    .small()
+                                    .label("Commit")
+                                    .on_click(cx.listener(|this, _, _, cx| this.git_commit(cx))),
+                            ),
+                    )
+                    .into_any_element()
+            }
+        }
+    }
+
+    fn render_settings_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let names = self
+            .workspace
+            .active_tab()
+            .map(|tab| mod_blocks::module_names(&tab.current_text))
+            .unwrap_or_default();
+        let mut list = v_flex().gap_2();
+        if names.is_empty() {
+            list = list.child(
+                div()
+                    .text_sm()
+                    .child("Open a file with `mod name { ... }` blocks to assign colors."),
+            );
+        }
+        for (ix, name) in names.into_iter().enumerate() {
+            let current = mod_blocks::color_for_module(&name, &self.settings);
+            let mut row = h_flex().gap_1().items_center().child(
+                div()
+                    .w(px(120.))
+                    .text_sm()
+                    .child(format!("{name}  {current}")),
+            );
+            for (p, hex) in DEFAULT_PALETTE.iter().enumerate() {
+                let name = name.clone();
+                let hex = *hex;
+                let swatch = mod_blocks::rgb_u32(hex).unwrap_or(0xffffff);
+                row = row.child(
+                    div()
+                        .id(("swatch", ix * 16 + p))
+                        .w(px(16.))
+                        .h(px(16.))
+                        .rounded(px(3.))
+                        .bg(rgb(swatch))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.color_target = Some(name.clone());
+                            this.assign_preset(name.clone(), hex, cx);
+                        })),
+                );
+            }
+            let pick_name = name.clone();
+            row = row.child(
+                Button::new(("pick", ix))
+                    .ghost()
+                    .small()
+                    .label("Custom")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.color_target = Some(pick_name.clone());
+                        cx.notify();
+                    })),
+            );
+            list = list.child(row);
+        }
+
+        div()
+            .id("settings-overlay")
+            .absolute()
+            .top(px(48.))
+            .right(px(16.))
+            .w(px(420.))
+            .p_3()
+            .bg(cx.theme().background)
+            .border_1()
+            .border_color(cx.theme().border)
+            .rounded(cx.theme().radius)
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(div().text_sm().child("Settings"))
+                    .child(
+                        Button::new("settings-compiler")
+                            .ghost()
+                            .small()
+                            .label("Choose compiler…")
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.prompt_compiler(window, cx)),
+                            ),
+                    )
+                    .child(div().text_xs().child("Module colors"))
+                    .child(list)
+                    .when(self.color_target.is_some(), |this| {
+                        this.child(ColorPicker::new(&self.color_picker))
+                    })
+                    .child(
+                        Button::new("settings-close")
+                            .small()
+                            .label("Close")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.settings_open = false;
+                                cx.notify();
+                            })),
+                    ),
             )
     }
 }
