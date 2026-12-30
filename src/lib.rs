@@ -10,5 +10,6 @@ pub mod lsp;
 pub mod pos;
 pub mod run;
 pub mod settings;
+pub mod text;
 pub mod uri;
 pub mod workspace;
