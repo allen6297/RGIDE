@@ -1,10 +1,16 @@
 //! RGIDE main window.
 
+use crate::breakpoints::BreakpointStore;
 use crate::compiler::{self, CompilerLookup, fmt_command};
+use crate::dap::{
+    DebugEvent, DebugSession, LaunchConfig, StackFrame, Variable, compiler_supports_dap,
+    missing_adapter_message,
+};
 use crate::explorer::FolderExpansion;
 use crate::file_tree::{self, FsNode};
 use crate::git::{self, FileStatus, GutterMark, RepoState};
 use crate::grammar::LANGUAGE_NAME;
+use crate::hints;
 use crate::launch::Launch;
 use crate::lsp::client::{LspClient, diagnostic_char_range};
 use crate::mod_blocks::{self, DEFAULT_PALETTE};
@@ -23,14 +29,15 @@ use gpui_component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerSta
 use gpui_component::highlighter::{Diagnostic as EditorDiagnostic, DiagnosticSeverity};
 use gpui_component::input::{
     CompletionProvider, DefinitionProvider, Editor, EditorState, GutterDecoration,
-    GutterDecorationCollection, HoverProvider, Input, InputEvent, InputState, LineDecoration,
-    LineDecorationCollection, LineDecorationProvider, Position, Rope, TabSize,
+    GutterDecorationCollection, HoverProvider, InlayHintProvider, Input, InputEvent, InputState,
+    LineDecoration, LineDecorationCollection, LineDecorationProvider, Position, Rope, TabSize,
 };
 use gpui_component::list::ListItem;
 use gpui_component::menu::{DropdownMenu as _, PopupMenu};
 use gpui_component::status_bar::StatusBar;
 use gpui_component::tree::{TreeEvent, TreeItem, TreeState, tree};
 use gpui_component::{ActiveTheme, IconName, Root, Sizable, TitleBar, h_flex, v_flex};
+use lsp_types::InlayHint;
 use lsp_types::{CompletionContext, CompletionResponse, Hover, LocationLink, ShowDocumentParams};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -54,7 +61,9 @@ actions!(
         SetCompiler,
         ToggleExplorer,
         ToggleOutput,
-        OpenSettings
+        OpenSettings,
+        ToggleBreakpoint,
+        Debug
     ]
 );
 
@@ -62,12 +71,24 @@ actions!(
 enum BottomTab {
     Terminal,
     Git,
+    Debug,
+}
+
+#[derive(Clone, Copy)]
+enum DebugCommand {
+    Continue,
+    Pause,
+    StepOver,
+    StepIn,
+    StepOut,
 }
 
 struct EditorChrome {
     gutter: GutterDecorationCollection,
     _lines: LineDecorationCollection,
+    _debug_lines: LineDecorationCollection,
     colors: Rc<RefCell<HashMap<usize, u32>>>,
+    debug_row: Rc<RefCell<Option<usize>>>,
 }
 
 struct ModTint {
@@ -89,6 +110,23 @@ impl Render for ExplorerResize {
 impl Render for OutputResize {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
+    }
+}
+
+struct DebugLine {
+    row: Rc<RefCell<Option<usize>>>,
+}
+
+impl LineDecorationProvider for DebugLine {
+    fn line_decorations(&self, rows: Range<usize>, _cx: &App) -> Vec<LineDecoration> {
+        let Some(row) = *self.row.borrow() else {
+            return Vec::new();
+        };
+        if rows.contains(&row) {
+            vec![LineDecoration::new(row).with_background(rgb(0xf59e0b).opacity(0.28).into())]
+        } else {
+            Vec::new()
+        }
     }
 }
 
@@ -134,6 +172,13 @@ pub struct RgideApp {
     status: String,
     poll_armed: bool,
     folder_expansion: FolderExpansion,
+    breakpoints: BreakpointStore,
+    debug: Option<DebugSession>,
+    debug_output: String,
+    debug_stack: Vec<StackFrame>,
+    debug_vars: Vec<Variable>,
+    debug_stopped: bool,
+    debug_waiting_input: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -181,6 +226,13 @@ impl RgideApp {
             status: "Ready".into(),
             poll_armed: false,
             folder_expansion: FolderExpansion::default(),
+            breakpoints: BreakpointStore::load(),
+            debug: None,
+            debug_output: String::new(),
+            debug_stack: Vec::new(),
+            debug_vars: Vec::new(),
+            debug_stopped: false,
+            debug_waiting_input: false,
             _subscriptions: Vec::new(),
         };
 
@@ -262,7 +314,8 @@ impl RgideApp {
             let Some(path) = self.workspace.tabs.get(ix).map(|tab| tab.path.clone()) else {
                 continue;
             };
-            self.attach_lsp_to_editor(editor, path, cx);
+            self.attach_lsp_to_editor(editor, path.clone(), cx);
+            self.attach_hints(editor, path, cx);
         }
     }
 
@@ -303,6 +356,24 @@ impl RgideApp {
                     .is_ok()
                 }));
             cx.notify();
+        });
+    }
+
+    fn attach_hints(&self, editor: &Entity<EditorState>, path: PathBuf, cx: &mut Context<Self>) {
+        if !file_tree::is_rosegold_file(&path) || !self.settings.show_inlay_hints {
+            editor.update(cx, |state, cx| {
+                state.lsp_mut().inlay_hint_provider = None;
+                state.refresh(cx);
+            });
+            return;
+        }
+        let provider = Rc::new(HintProvider {
+            client: self.lsp.clone(),
+            path,
+        });
+        editor.update(cx, |state, cx| {
+            state.lsp_mut().inlay_hint_provider = Some(provider);
+            state.refresh(cx);
         });
     }
 
@@ -411,15 +482,25 @@ impl RgideApp {
                 }),
                 cx,
             );
+            let debug_row = Rc::new(RefCell::new(None));
+            let debug_lines = state.create_line_decorations_collection(
+                Rc::new(DebugLine {
+                    row: debug_row.clone(),
+                }),
+                cx,
+            );
             EditorChrome {
                 gutter,
                 _lines: lines,
+                _debug_lines: debug_lines,
                 colors,
+                debug_row,
             }
         });
         self.chrome.push(chrome);
 
         self.attach_lsp_to_editor(&editor, path.clone(), cx);
+        self.attach_hints(&editor, path.clone(), cx);
 
         let path_for_sub = path.clone();
         let subscription = cx.subscribe_in(&editor, window, {
@@ -434,7 +515,11 @@ impl RgideApp {
                     .iter_mut()
                     .find(|tab| tab.path == path_for_sub)
                 {
+                    let previous = tab.current_text.clone();
                     tab.current_text = value.clone();
+                    this.breakpoints
+                        .follow_edit(&path_for_sub, &previous, &value);
+                    let _ = this.breakpoints.save();
                 }
                 if let Some(lsp) = &this.lsp {
                     let _ = lsp.sync_document(&path_for_sub, &value);
@@ -658,10 +743,266 @@ impl RgideApp {
     }
 
     fn stop_run(&mut self, cx: &mut Context<Self>) {
+        if self.debug.is_some() {
+            self.stop_debug(cx);
+            return;
+        }
         if self.terminal_running {
             self.stop_terminal();
             self.terminal_output.push_str("\n[stopped]\n");
             self.status = "Stopped".into();
+        }
+        cx.notify();
+    }
+
+    fn toggle_breakpoint_at_cursor(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = self.active_editor() else {
+            return;
+        };
+        let line = editor.read(cx).cursor_position().line as usize;
+        self.toggle_breakpoint_line(line, cx);
+    }
+
+    fn toggle_breakpoint_line(&mut self, line: usize, cx: &mut Context<Self>) {
+        let Some(path) = self.workspace.active_tab().map(|tab| tab.path.clone()) else {
+            return;
+        };
+        self.breakpoints.toggle(&path, line);
+        let _ = self.breakpoints.save();
+        self.status = if self.breakpoints.contains(&path, line) {
+            format!("Breakpoint on line {}", line + 1)
+        } else {
+            format!("Breakpoint cleared on line {}", line + 1)
+        };
+        cx.notify();
+    }
+
+    fn start_debug(&mut self, cx: &mut Context<Self>) {
+        if self.debug.is_some() || self.terminal_running {
+            self.status = "A program is already running".into();
+            cx.notify();
+            return;
+        }
+        let Some(tab) = self.workspace.active_tab() else {
+            self.status = "Open a .rg file to debug".into();
+            cx.notify();
+            return;
+        };
+        let dirty = tab.dirty();
+        let path = tab.path.clone();
+        if dirty {
+            self.save_active(cx);
+        }
+        if !file_tree::is_rosegold_file(&path) {
+            self.status = "Debug works on .rg files".into();
+            cx.notify();
+            return;
+        }
+        let session = if let Some(command) = self
+            .settings
+            .debug_adapter
+            .as_deref()
+            .map(str::trim)
+            .filter(|command| !command.is_empty())
+        {
+            DebugSession::start_command(command)
+        } else {
+            let CompilerLookup::Found(found) = self.compiler.clone() else {
+                self.status = compiler::missing_compiler_message(&self.compiler)
+                    .unwrap_or_else(|| "Compiler missing".into());
+                cx.notify();
+                return;
+            };
+            if !compiler_supports_dap(&found.path) {
+                self.status = missing_adapter_message(&format!("{} dap", found.path.display()));
+                self.show_output = true;
+                self.bottom_tab = BottomTab::Debug;
+                self.debug_output = format!("{}\n", self.status);
+                cx.notify();
+                return;
+            }
+            DebugSession::start_rosegold(&found.path)
+        };
+        let session = match session {
+            Ok(session) => session,
+            Err(err) => {
+                self.status = err;
+                cx.notify();
+                return;
+            }
+        };
+        let cwd = run_cwd(&path, self.workspace.root.as_ref());
+        let mut breakpoints = Vec::new();
+        for (file, lines) in &self.breakpoints.files {
+            if !lines.is_empty() {
+                breakpoints.push((PathBuf::from(file), lines.clone()));
+            }
+        }
+        let launch = LaunchConfig {
+            program: path,
+            cwd,
+            args: Vec::new(),
+            stop_on_entry: true,
+            stdin: None,
+        };
+        if let Err(err) = session.begin(&launch, &breakpoints) {
+            session.shutdown();
+            self.status = err;
+            cx.notify();
+            return;
+        }
+        self.debug = Some(session);
+        self.debug_output.clear();
+        self.debug_stack.clear();
+        self.debug_vars.clear();
+        self.debug_stopped = false;
+        self.debug_waiting_input = false;
+        self.show_output = true;
+        self.bottom_tab = BottomTab::Debug;
+        self.status = "Debugging…".into();
+        cx.notify();
+    }
+
+    fn debug_command(&mut self, command: DebugCommand, cx: &mut Context<Self>) {
+        let Some(session) = &self.debug else {
+            return;
+        };
+        let result = match command {
+            DebugCommand::Continue => session.continue_(),
+            DebugCommand::Pause => session.pause(),
+            DebugCommand::StepOver => session.next(),
+            DebugCommand::StepIn => session.step_in(),
+            DebugCommand::StepOut => session.step_out(),
+        };
+        if let Err(err) = result {
+            self.status = err;
+        } else {
+            self.debug_stopped = false;
+            self.clear_debug_line(cx);
+            self.status = "Debugging…".into();
+        }
+        cx.notify();
+    }
+
+    fn stop_debug(&mut self, cx: &mut Context<Self>) {
+        if let Some(session) = self.debug.take() {
+            let _ = session.disconnect();
+        }
+        self.debug_stopped = false;
+        self.debug_waiting_input = false;
+        self.debug_output.push_str("\n[debug stopped]\n");
+        self.clear_debug_line(cx);
+        self.status = "Debug stopped".into();
+        cx.notify();
+    }
+
+    fn poll_debug(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.debug.as_ref() else {
+            return;
+        };
+        let events = session.poll();
+        if events.is_empty() {
+            return;
+        }
+        let mut stopped = false;
+        let mut terminated = false;
+        for event in events {
+            match event {
+                DebugEvent::Output(text) => self.debug_output.push_str(&text),
+                DebugEvent::Stopped { reason } => {
+                    self.debug_stopped = true;
+                    self.status = format!("Stopped ({reason})");
+                    stopped = true;
+                }
+                DebugEvent::ReadLine => {
+                    self.debug_waiting_input = true;
+                    self.bottom_tab = BottomTab::Debug;
+                    self.status = "Program is waiting for input".into();
+                }
+                DebugEvent::Terminated => terminated = true,
+                DebugEvent::Failed(err) => self.status = err,
+            }
+        }
+        if stopped {
+            let snapshot = self.debug.as_ref().map(|session| {
+                let frames = session.stack_trace();
+                let vars = frames
+                    .as_ref()
+                    .ok()
+                    .and_then(|frames| frames.first())
+                    .and_then(|frame| session.variables(frame.id).ok());
+                (frames, vars)
+            });
+            if let Some((frames, vars)) = snapshot {
+                match frames {
+                    Ok(frames) => {
+                        if let Some(frame) = frames.first().cloned() {
+                            self.highlight_debug_frame(&frame, window, cx);
+                        }
+                        if let Some(vars) = vars {
+                            self.debug_vars = vars;
+                        }
+                        self.debug_stack = frames;
+                    }
+                    Err(err) => self.status = err,
+                }
+            }
+        }
+        if terminated {
+            if let Some(session) = self.debug.take() {
+                session.shutdown();
+            }
+            self.debug_stopped = false;
+            self.debug_waiting_input = false;
+            self.clear_debug_line(cx);
+            self.status = "Debug finished".into();
+        }
+        cx.notify();
+    }
+
+    fn highlight_debug_frame(
+        &mut self,
+        frame: &StackFrame,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = frame.path.clone() else {
+            return;
+        };
+        if !self.workspace.tabs.iter().any(|tab| tab.path == path) && path.is_file() {
+            self.open_path(path.clone(), window, cx);
+        }
+        let row = frame.line.saturating_sub(1) as usize;
+        for chrome in &self.chrome {
+            *chrome.debug_row.borrow_mut() = None;
+        }
+        if let Some(ix) = self.workspace.tabs.iter().position(|tab| tab.path == path) {
+            if let Some(chrome) = self.chrome.get(ix) {
+                *chrome.debug_row.borrow_mut() = Some(row);
+            }
+            if let Some(editor) = self.editors.get(ix) {
+                editor.update(cx, |_, cx| cx.notify());
+            }
+            self.workspace.active = Some(ix);
+        }
+    }
+
+    fn clear_debug_line(&mut self, cx: &mut Context<Self>) {
+        for chrome in &self.chrome {
+            *chrome.debug_row.borrow_mut() = None;
+        }
+        for editor in &self.editors {
+            editor.update(cx, |_, cx| cx.notify());
+        }
+    }
+
+    fn toggle_inlay_hints(&mut self, cx: &mut Context<Self>) {
+        self.settings.show_inlay_hints = !self.settings.show_inlay_hints;
+        self.persist_settings();
+        for (ix, editor) in self.editors.iter().enumerate() {
+            if let Some(path) = self.workspace.tabs.get(ix).map(|tab| tab.path.clone()) {
+                self.attach_hints(editor, path, cx);
+            }
         }
         cx.notify();
     }
@@ -681,6 +1022,27 @@ impl RgideApp {
         cx: &mut Context<Self>,
     ) {
         let line = state.read(cx).value().to_string();
+        if self.debug.is_some() {
+            if self.debug_waiting_input {
+                if let Some(session) = &self.debug {
+                    match session.send_input(&format!("{line}\n")) {
+                        Ok(()) => {
+                            self.debug_output.push_str(&format!("{line}\n"));
+                            self.debug_waiting_input = false;
+                            self.status = "Debugging…".into();
+                        }
+                        Err(err) => self.status = err,
+                    }
+                }
+            } else {
+                self.status = "The debuggee is not waiting for input".into();
+            }
+            state.update(cx, |input, cx| {
+                input.set_value("", window, cx);
+            });
+            cx.notify();
+            return;
+        }
         if !self.terminal_running {
             self.start_shell(cx);
         }
@@ -765,7 +1127,9 @@ impl RgideApp {
             }
         }
 
-        if self.terminal_running {
+        self.poll_debug(window, cx);
+
+        if self.terminal_running || self.debug.is_some() {
             window.request_animation_frame();
         } else if !self.poll_armed {
             self.poll_armed = true;
@@ -1061,6 +1425,36 @@ struct RoseLsp {
     path: PathBuf,
 }
 
+struct HintProvider {
+    client: Option<LspClient>,
+    path: PathBuf,
+}
+
+impl InlayHintProvider for HintProvider {
+    fn inlay_hints(
+        &self,
+        text: &Rope,
+        _range: Range<usize>,
+        _window: &mut Window,
+        cx: &mut App,
+    ) -> Task<anyhow::Result<Vec<InlayHint>>> {
+        let client = self.client.clone();
+        let path = self.path.clone();
+        let source = text.to_string();
+        cx.background_spawn(async move {
+            if let Some(client) = client {
+                if let Ok(result) = client.inlay_hints(&path, &source) {
+                    let hints = hints::parse_lsp_hints(&result);
+                    if !hints.is_empty() {
+                        return Ok(hints);
+                    }
+                }
+            }
+            Ok(hints::syntax_hints(&source))
+        })
+    }
+}
+
 impl CompletionProvider for RoseLsp {
     fn completions(
         &self,
@@ -1282,7 +1676,7 @@ impl Render for RgideApp {
         self.poll_background(window, cx);
 
         let compiler_ok = matches!(self.compiler, CompilerLookup::Found(_));
-        let running = self.terminal_running;
+        let running = self.terminal_running || self.debug.is_some();
         let title = self
             .workspace
             .active_tab()
@@ -1310,6 +1704,12 @@ impl Render for RgideApp {
             .on_action(cx.listener(|this, _: &Format, window, cx| this.format_active(window, cx)))
             .on_action(cx.listener(|this, _: &Run, _, cx| this.run_active(cx)))
             .on_action(cx.listener(|this, _: &Stop, _, cx| this.stop_run(cx)))
+            .on_action(
+                cx.listener(|this, _: &ToggleBreakpoint, _, cx| {
+                    this.toggle_breakpoint_at_cursor(cx)
+                }),
+            )
+            .on_action(cx.listener(|this, _: &Debug, _, cx| this.start_debug(cx)))
             .on_action(
                 cx.listener(|this, _: &SetCompiler, window, cx| this.prompt_compiler(window, cx)),
             )
@@ -1465,16 +1865,76 @@ impl RgideApp {
                     .small()
                     .icon(IconName::Play)
                     .tooltip("Run")
-                    .disabled(!compiler_ok || running)
+                    .disabled(!compiler_ok || running || self.debug.is_some())
                     .on_click(cx.listener(|this, _, _, cx| this.run_active(cx))),
             )
+            .child(
+                Button::new("debug")
+                    .ghost()
+                    .small()
+                    .label("Debug")
+                    .tooltip("Start debugging")
+                    .disabled(!compiler_ok || running || self.debug.is_some())
+                    .on_click(cx.listener(|this, _, _, cx| this.start_debug(cx))),
+            )
+            .when(self.debug.is_some(), |this| {
+                this.child(
+                    Button::new("debug-continue")
+                        .ghost()
+                        .small()
+                        .label("Continue")
+                        .disabled(!self.debug_stopped)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.debug_command(DebugCommand::Continue, cx)
+                        })),
+                )
+                .child(
+                    Button::new("debug-pause")
+                        .ghost()
+                        .small()
+                        .label("Pause")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.debug_command(DebugCommand::Pause, cx)
+                        })),
+                )
+                .child(
+                    Button::new("debug-step")
+                        .ghost()
+                        .small()
+                        .label("Step Over")
+                        .disabled(!self.debug_stopped)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.debug_command(DebugCommand::StepOver, cx)
+                        })),
+                )
+                .child(
+                    Button::new("debug-in")
+                        .ghost()
+                        .small()
+                        .label("Step In")
+                        .disabled(!self.debug_stopped)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.debug_command(DebugCommand::StepIn, cx)
+                        })),
+                )
+                .child(
+                    Button::new("debug-out")
+                        .ghost()
+                        .small()
+                        .label("Step Out")
+                        .disabled(!self.debug_stopped)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.debug_command(DebugCommand::StepOut, cx)
+                        })),
+                )
+            })
             .child(
                 Button::new("stop")
                     .danger()
                     .small()
                     .icon(IconName::Square)
                     .tooltip("Stop")
-                    .disabled(!running)
+                    .disabled(!running && self.debug.is_none())
                     .on_click(cx.listener(|this, _, _, cx| this.stop_run(cx))),
             )
             .child(
@@ -1729,12 +2189,19 @@ impl RgideApp {
 
     fn render_editor(&self, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(editor) = self.active_editor() {
-            Editor::new(&editor)
-                .bordered(false)
-                .p_0()
-                .h_full()
-                .font_family(cx.theme().mono_font_family.clone())
-                .text_size(cx.theme().mono_font_size)
+            h_flex()
+                .size_full()
+                .child(self.render_gutter(cx))
+                .child(
+                    div().flex_1().h_full().child(
+                        Editor::new(&editor)
+                            .bordered(false)
+                            .p_0()
+                            .h_full()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_size(cx.theme().mono_font_size),
+                    ),
+                )
                 .into_any_element()
         } else {
             div()
@@ -1746,6 +2213,100 @@ impl RgideApp {
                 .child("Open a folder or a .rg file")
                 .into_any_element()
         }
+    }
+
+    fn render_gutter(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(editor) = self.active_editor() else {
+            return div().into_any_element();
+        };
+        let Some(tab) = self.workspace.active_tab() else {
+            return div().into_any_element();
+        };
+        let state = editor.read(cx);
+        let line_height = state.line_height().unwrap_or(px(20.));
+        let scroll_y = state.scroll_offset().y;
+        let text = tab.current_text.clone();
+        let path = tab.path.clone();
+        let mains = hints::main_lines(&text);
+        let breaks = self.breakpoints.lines(&path);
+        let diagnostics = self
+            .lsp
+            .as_ref()
+            .map(|lsp| lsp.diagnostics_for(&path_to_uri(&path)))
+            .unwrap_or_default();
+        let line_count = text.lines().count().max(1);
+        let mut column = div()
+            .id("debug-gutter")
+            .w(px(28.))
+            .h_full()
+            .overflow_hidden()
+            .bg(cx.theme().background)
+            .relative();
+        let height: f32 = line_height.into();
+        let scroll: f32 = scroll_y.into();
+        for line in 0..line_count {
+            let top = line as f32 * height - scroll;
+            if top + height < 0. || top > 2000. {
+                continue;
+            }
+            let is_main = mains.contains(&line);
+            let is_break = breaks.contains(&line);
+            let severity = diagnostics.iter().find_map(|diag| {
+                if diag.range.start.line as usize == line {
+                    Some(diag.severity)
+                } else {
+                    None
+                }
+            });
+            let mark = if is_main {
+                "▶"
+            } else if is_break {
+                "●"
+            } else if matches!(
+                severity.flatten(),
+                Some(lsp_types::DiagnosticSeverity::ERROR) | None
+            ) && severity.is_some()
+            {
+                "!"
+            } else if severity.is_some() {
+                "▲"
+            } else {
+                ""
+            };
+            let color = if is_main {
+                rgb(0x22c55e)
+            } else if is_break {
+                rgb(0xef4444)
+            } else if mark == "!" {
+                rgb(0xef4444)
+            } else {
+                rgb(0xf59e0b)
+            };
+            column = column.child(
+                div()
+                    .id(("gutter-line", line))
+                    .absolute()
+                    .top(px(top))
+                    .left_0()
+                    .w_full()
+                    .h(line_height)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .text_color(color)
+                    .text_xs()
+                    .child(mark)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if is_main {
+                            this.run_active(cx);
+                        } else {
+                            this.toggle_breakpoint_line(line, cx);
+                        }
+                    })),
+            );
+        }
+        column.into_any_element()
     }
 
     fn render_bottom(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1783,11 +2344,22 @@ impl RgideApp {
                                 this.refresh_git(cx);
                                 cx.notify();
                             })),
+                    )
+                    .child(
+                        Button::new("tab-debug")
+                            .ghost()
+                            .small()
+                            .label("Debug")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.bottom_tab = BottomTab::Debug;
+                                cx.notify();
+                            })),
                     ),
             )
             .child(match self.bottom_tab {
                 BottomTab::Terminal => self.render_terminal(cx).into_any_element(),
                 BottomTab::Git => self.render_git(cx).into_any_element(),
+                BottomTab::Debug => self.render_debug(cx).into_any_element(),
             })
     }
 
@@ -1816,6 +2388,78 @@ impl RgideApp {
                     .gap_1()
                     .child(div().text_sm().child(">"))
                     .child(div().flex_1().child(Input::new(&self.term_input).small())),
+            )
+    }
+
+    fn render_debug(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut stack = v_flex().gap_1().child(div().text_xs().child("Call stack"));
+        if self.debug_stack.is_empty() {
+            stack = stack.child(div().text_xs().child("No frames"));
+        }
+        for frame in &self.debug_stack {
+            let file = frame
+                .path
+                .as_ref()
+                .and_then(|path| path.file_name())
+                .and_then(|name| name.to_str())
+                .unwrap_or("");
+            stack = stack.child(
+                div()
+                    .text_sm()
+                    .child(format!("{}  {}:{}", frame.name, file, frame.line)),
+            );
+        }
+        let mut vars = v_flex().gap_1().child(div().text_xs().child("Variables"));
+        if self.debug_vars.is_empty() {
+            vars = vars.child(div().text_xs().child("No variables"));
+        }
+        for var in &self.debug_vars {
+            vars = vars.child(
+                div()
+                    .text_sm()
+                    .child(format!("{} = {}  {}", var.name, var.value, var.ty)),
+            );
+        }
+        h_flex()
+            .size_full()
+            .child(
+                v_flex()
+                    .flex_1()
+                    .h_full()
+                    .child(
+                        div()
+                            .id("debug-output")
+                            .flex_1()
+                            .px_2()
+                            .overflow_y_scroll()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_sm()
+                            .child(if self.debug_output.is_empty() {
+                                "Debug output appears here.".to_string()
+                            } else {
+                                self.debug_output.clone()
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .px_2()
+                            .py_1()
+                            .gap_1()
+                            .child(div().text_sm().child(">"))
+                            .child(div().flex_1().child(Input::new(&self.term_input).small())),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .id("debug-inspect")
+                    .w(px(280.))
+                    .h_full()
+                    .px_2()
+                    .overflow_y_scroll()
+                    .border_l_1()
+                    .border_color(cx.theme().border)
+                    .child(stack)
+                    .child(vars),
             )
     }
 
@@ -1998,6 +2642,17 @@ impl RgideApp {
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.prompt_compiler(window, cx)),
                             ),
+                    )
+                    .child(
+                        Button::new("settings-hints")
+                            .ghost()
+                            .small()
+                            .label(if self.settings.show_inlay_hints {
+                                "Inline hints: on"
+                            } else {
+                                "Inline hints: off"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_inlay_hints(cx))),
                     )
                     .child(div().text_xs().child("Module colors"))
                     .child(list)
