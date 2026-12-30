@@ -315,6 +315,36 @@ mod tests {
     }
 
     #[test]
+    fn a_finished_program_reports_exit_while_the_reader_may_stay_open() {
+        let _guard = pty_test_lock();
+        let session = if cfg!(windows) {
+            TerminalSession::spawn_program(Path::new("cmd.exe"), &["/C", "exit", "0"], None)
+        } else {
+            TerminalSession::spawn_program(Path::new("true"), &[], None)
+        }
+        .expect("pty should start");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let mut finished = false;
+        while std::time::Instant::now() < deadline {
+            match session.events.recv_timeout(Duration::from_millis(200)) {
+                Ok(TermEvent::Finished { code }) => {
+                    assert_eq!(code, Some(0));
+                    finished = true;
+                    break;
+                }
+                Ok(TermEvent::Output(_)) => {}
+                Err(_) => {}
+            }
+        }
+        session.stop();
+        assert!(
+            finished,
+            "the waiter must report Finished after the process exits"
+        );
+    }
+
+    #[test]
     fn pty_accepts_stdin() {
         let _guard = pty_test_lock();
         let session = if cfg!(windows) {

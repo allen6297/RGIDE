@@ -20,6 +20,7 @@ use crate::run::run_cwd;
 use crate::settings::{self, Settings};
 use crate::terminal::{TermEvent, TerminalSession};
 use crate::text::{read_normalized, write_with_ending};
+use crate::toolbar::{self, ToolbarInput};
 use crate::uri::{path_to_uri, uri_to_path};
 use crate::workspace::Workspace;
 use gpui::PromptLevel;
@@ -1135,6 +1136,13 @@ impl RgideApp {
                                 .push_str(&format!("\n[exit {}]\n", code.unwrap_or(-1)));
                             self.terminal_exit_reported = true;
                         }
+                        // ConPTY can keep the reader blocked after the child
+                        // exits, so the channel may never disconnect. The
+                        // process is done: Run and Debug have to come back.
+                        self.terminal_running = false;
+                        if self.status == "Running…" || self.status == "Starting…" {
+                            self.status = "Ready".into();
+                        }
                     }
                     Err(std::sync::mpsc::TryRecvError::Empty) => break,
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -2108,7 +2116,12 @@ impl Render for RgideApp {
         }
 
         let compiler_ok = matches!(self.compiler, CompilerLookup::Found(_));
-        let running = self.terminal_running || self.debug.is_some();
+        let toolbar = toolbar::buttons(ToolbarInput {
+            compiler_ok,
+            terminal_running: self.terminal_running,
+            run_starting: self.run_starting,
+            debugging: self.debug.is_some(),
+        });
         let title = self
             .workspace
             .active_tab()
@@ -2196,7 +2209,7 @@ impl Render for RgideApp {
                         .px_2()
                         .justify_between()
                         .child(div().text_sm().child(title))
-                        .child(self.render_toolbar(compiler_ok, running, cx)),
+                        .child(self.render_toolbar(toolbar, cx)),
                 ),
             )
             .when(!compiler_ok, |this| {
@@ -2257,12 +2270,15 @@ impl RgideApp {
 
     fn render_toolbar(
         &self,
-        compiler_ok: bool,
-        running: bool,
+        toolbar: toolbar::ToolbarButtons,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         h_flex()
+            .id("toolbar")
             .gap_1()
+            // The title bar marks its whole content as a Windows drag caption.
+            // Without this, caption hit-testing swallows the button clicks.
+            .occlude()
             .child(
                 Button::new("menu")
                     .ghost()
@@ -2312,7 +2328,7 @@ impl RgideApp {
                     .cursor_pointer()
                     .small()
                     .label("Format")
-                    .disabled(!compiler_ok)
+                    .disabled(!toolbar.format)
                     .on_click(cx.listener(|this, _, window, cx| this.format_active(window, cx))),
             )
             .child(
@@ -2322,7 +2338,7 @@ impl RgideApp {
                     .small()
                     .icon(IconName::Play)
                     .tooltip("Run")
-                    .disabled(!compiler_ok || running || self.debug.is_some())
+                    .disabled(!toolbar.run)
                     .on_click(cx.listener(|this, _, _, cx| this.run_active(cx))),
             )
             .child(
@@ -2332,7 +2348,7 @@ impl RgideApp {
                     .small()
                     .label("Debug")
                     .tooltip("Start debugging")
-                    .disabled(!compiler_ok || running || self.debug.is_some())
+                    .disabled(!toolbar.debug)
                     .on_click(cx.listener(|this, _, _, cx| this.start_debug(cx))),
             )
             .when(self.debug.is_some(), |this| {
@@ -2398,7 +2414,7 @@ impl RgideApp {
                     .small()
                     .icon(IconName::Square)
                     .tooltip("Stop")
-                    .disabled(!running && self.debug.is_none())
+                    .disabled(!toolbar.stop)
                     .on_click(cx.listener(|this, _, _, cx| this.stop_run(cx))),
             )
             .child(

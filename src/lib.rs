@@ -20,5 +20,6 @@ pub mod samples;
 pub mod settings;
 pub mod terminal;
 pub mod text;
+pub mod toolbar;
 pub mod uri;
 pub mod workspace;
