@@ -687,8 +687,6 @@ impl RgideApp {
         if let Some(session) = &self.terminal {
             if let Err(err) = session.write_line(&line) {
                 self.status = err;
-            } else {
-                self.terminal_output.push_str(&format!("> {line}\n"));
             }
         }
         state.update(cx, |input, cx| {
