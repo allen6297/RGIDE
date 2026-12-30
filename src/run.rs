@@ -152,14 +152,21 @@ mod tests {
         cmd.stderr(std::process::Stdio::piped());
         let session = spawn_session(cmd).unwrap();
         let mut saw = false;
-        while let Ok(event) = session
-            .events
-            .recv_timeout(std::time::Duration::from_secs(5))
-        {
-            match event {
-                RunEvent::Line(line) if line.contains("hello-rgide") => saw = true,
-                RunEvent::Finished { .. } => break,
-                _ => {}
+        let mut finished = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            match session
+                .events
+                .recv_timeout(std::time::Duration::from_millis(200))
+            {
+                Ok(RunEvent::Line(line)) if line.contains("hello-rgide") => saw = true,
+                Ok(RunEvent::Finished { .. }) => finished = true,
+                Ok(_) => {}
+                Err(_) if finished => break,
+                Err(_) => {}
+            }
+            if saw && finished {
+                break;
             }
         }
         assert!(saw);
