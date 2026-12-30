@@ -8,6 +8,7 @@ use crate::lsp::client::{LspClient, diagnostic_char_range};
 use crate::pos::lsp_to_char_position;
 use crate::run::{RunEvent, RunSession, run_cwd};
 use crate::settings::Settings;
+use crate::text::{read_normalized, write_with_ending};
 use crate::uri::{path_to_uri, uri_to_path};
 use crate::workspace::Workspace;
 use gpui::prelude::FluentBuilder;
@@ -25,7 +26,6 @@ use gpui_component::status_bar::StatusBar;
 use gpui_component::tree::{TreeItem, TreeState, tree};
 use gpui_component::{ActiveTheme, IconName, Root, Sizable, TitleBar, h_flex, v_flex};
 use lsp_types::{CompletionContext, CompletionResponse, Hover, LocationLink, ShowDocumentParams};
-use std::fs;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
@@ -180,8 +180,8 @@ impl RgideApp {
 
     fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let path = absolutize(path);
-        let text = match fs::read_to_string(&path) {
-            Ok(text) => text,
+        let (text, line_ending) = match read_normalized(&path) {
+            Ok(loaded) => loaded,
             Err(err) => {
                 self.status = format!("Could not open {}: {err}", path.display());
                 cx.notify();
@@ -193,7 +193,9 @@ impl RgideApp {
                 self.open_folder_path(parent.to_path_buf(), window, cx);
             }
         }
-        let ix = self.workspace.open_file(path.clone(), text.clone());
+        let ix = self
+            .workspace
+            .open_file_with_ending(path.clone(), text.clone(), line_ending);
         if ix >= self.editors.len() {
             let editor = self.make_editor(path.clone(), text, window, cx);
             // The editor may normalize the buffer; treat that as the clean baseline.
@@ -280,7 +282,8 @@ impl RgideApp {
         };
         let text = editor.read(cx).value().to_string();
         let path = self.workspace.tabs[ix].path.clone();
-        match fs::write(&path, &text) {
+        let ending = self.workspace.tabs[ix].line_ending;
+        match write_with_ending(&path, &text, ending) {
             Ok(()) => {
                 self.workspace.tabs[ix].current_text = text;
                 self.workspace.tabs[ix].mark_saved();
@@ -658,7 +661,7 @@ fn absolutize(path: PathBuf) -> PathBuf {
             .map(|cwd| cwd.join(&path))
             .unwrap_or(path)
     };
-    joined.canonicalize().unwrap_or(joined)
+    dunce::canonicalize(&joined).unwrap_or(joined)
 }
 
 fn tree_items(node: &FsNode) -> Vec<TreeItem> {

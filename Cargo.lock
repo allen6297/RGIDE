@@ -5080,6 +5080,7 @@ dependencies = [
  "anyhow",
  "cc",
  "dirs",
+ "dunce",
  "gpui",
  "gpui-component",
  "gpui-kit-assets",

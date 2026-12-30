@@ -1,5 +1,6 @@
 //! Open tabs and dirty tracking. UI-independent.
 
+use crate::text::LineEnding;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -7,14 +8,20 @@ pub struct Tab {
     pub path: PathBuf,
     pub saved_text: String,
     pub current_text: String,
+    pub line_ending: LineEnding,
 }
 
 impl Tab {
     pub fn new(path: PathBuf, text: String) -> Self {
+        Self::with_ending(path, text, LineEnding::Lf)
+    }
+
+    pub fn with_ending(path: PathBuf, text: String, line_ending: LineEnding) -> Self {
         Self {
             path,
             saved_text: text.clone(),
             current_text: text,
+            line_ending,
         }
     }
 
@@ -53,11 +60,20 @@ impl Workspace {
     }
 
     pub fn open_file(&mut self, path: PathBuf, text: String) -> usize {
+        self.open_file_with_ending(path, text, LineEnding::Lf)
+    }
+
+    pub fn open_file_with_ending(
+        &mut self,
+        path: PathBuf,
+        text: String,
+        line_ending: LineEnding,
+    ) -> usize {
         if let Some(ix) = self.tabs.iter().position(|tab| same_path(&tab.path, &path)) {
             self.active = Some(ix);
             return ix;
         }
-        self.tabs.push(Tab::new(path, text));
+        self.tabs.push(Tab::with_ending(path, text, line_ending));
         let ix = self.tabs.len() - 1;
         self.active = Some(ix);
         ix
@@ -124,6 +140,18 @@ mod tests {
         assert_eq!(tab.title(), "main.rg*");
         tab.mark_saved();
         assert!(!tab.dirty());
+    }
+
+    #[test]
+    fn freshly_opened_normalized_text_is_clean() {
+        let tab = Tab::with_ending(
+            PathBuf::from("main.rg"),
+            "mod main;\n\nimport util;\n".into(),
+            crate::text::LineEnding::Crlf,
+        );
+        assert!(!tab.dirty());
+        assert_eq!(tab.title(), "main.rg");
+        assert_eq!(tab.line_ending, crate::text::LineEnding::Crlf);
     }
 
     #[test]
