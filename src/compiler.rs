@@ -155,6 +155,33 @@ pub fn check_command(compiler: &Path, file: &Path) -> Command {
     cmd
 }
 
+/// Link a native binary. Native `print` flushes stdout, unlike `rosegold run`.
+pub fn link_command(compiler: &Path, file: &Path, output: &Path) -> Command {
+    let mut cmd = Command::new(compiler);
+    cmd.arg("llvm")
+        .arg("--link")
+        .arg(file)
+        .arg("-o")
+        .arg(output);
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    cmd
+}
+
+/// Temporary native binary path for an interactive Run.
+pub fn native_run_path(file: &Path) -> PathBuf {
+    let stem = file
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .unwrap_or("program");
+    let mut name = format!("rgide-{}-{stem}", std::process::id());
+    if cfg!(windows) {
+        name.push_str(".exe");
+    }
+    env::temp_dir().join("rgide-run").join(name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -257,6 +284,20 @@ mod tests {
         assert!(debug.contains("rosegold"));
         assert!(debug.contains("run"));
         assert!(debug.contains("--fn"));
+        assert!(!debug.contains("\"rg\""));
+    }
+
+    #[test]
+    fn link_command_uses_rosegold_llvm_not_rg() {
+        let cmd = link_command(
+            Path::new("/opt/rosegold"),
+            Path::new("ask.rg"),
+            Path::new("/tmp/ask"),
+        );
+        let debug = format!("{cmd:?}");
+        assert!(debug.contains("rosegold"));
+        assert!(debug.contains("llvm"));
+        assert!(debug.contains("--link"));
         assert!(!debug.contains("\"rg\""));
     }
 }
