@@ -95,6 +95,7 @@ pub struct RgideApp {
     terminal: Option<TerminalSession>,
     terminal_output: String,
     terminal_running: bool,
+    terminal_exit_reported: bool,
     git: RepoState,
     git_input: Entity<InputState>,
     term_input: Entity<InputState>,
@@ -133,6 +134,7 @@ impl RgideApp {
             terminal: None,
             terminal_output: String::new(),
             terminal_running: false,
+            terminal_exit_reported: false,
             git: RepoState::NotARepo,
             git_input: git_input.clone(),
             term_input: term_input.clone(),
@@ -619,6 +621,7 @@ impl RgideApp {
             session.stop();
         }
         self.terminal_running = false;
+        self.terminal_exit_reported = false;
     }
 
     fn send_terminal_line(
@@ -646,20 +649,29 @@ impl RgideApp {
 
     fn poll_background(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(session) = &self.terminal {
-            let mut finished = false;
-            while let Ok(event) = session.events.try_recv() {
-                match event {
-                    TermEvent::Output(text) => self.terminal_output.push_str(&text),
-                    TermEvent::Finished { code } => {
-                        self.terminal_output
-                            .push_str(&format!("\n[exit {}]\n", code.unwrap_or(-1)));
-                        finished = true;
+            let mut disconnected = false;
+            loop {
+                match session.events.try_recv() {
+                    Ok(TermEvent::Output(text)) => self.terminal_output.push_str(&text),
+                    Ok(TermEvent::Finished { code }) => {
+                        if !self.terminal_exit_reported {
+                            self.terminal_output
+                                .push_str(&format!("\n[exit {}]\n", code.unwrap_or(-1)));
+                            self.terminal_exit_reported = true;
+                        }
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
                     }
                 }
             }
-            if finished {
+            // Keep the session after Finished so late PTY output is not dropped.
+            if disconnected {
                 self.terminal = None;
                 self.terminal_running = false;
+                self.terminal_exit_reported = false;
                 self.status = "Ready".into();
             }
         }

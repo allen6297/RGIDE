@@ -67,7 +67,11 @@ impl TerminalSession {
 
     pub fn write_line(&self, line: &str) -> Result<(), String> {
         let mut payload = line.as_bytes().to_vec();
-        payload.extend_from_slice(b"\r");
+        if cfg!(windows) {
+            payload.extend_from_slice(b"\r\n");
+        } else {
+            payload.push(b'\r');
+        }
         self.write_all(&payload)
     }
 
@@ -106,9 +110,6 @@ fn spawn(cmd: CommandBuilder) -> Result<TerminalSession, String> {
         .slave
         .spawn_command(cmd)
         .map_err(|err| format!("failed to start program: {err}"))?;
-    // Drop the slave after spawn so the master can observe EOF, matching
-    // portable-pty's examples. Leaving it open can stall ConPTY on Windows.
-    drop(pair.slave);
     let killer = child.clone_killer();
     let reader = pair
         .master
@@ -120,7 +121,11 @@ fn spawn(cmd: CommandBuilder) -> Result<TerminalSession, String> {
         .map_err(|err| format!("failed to write terminal: {err}"))?;
 
     let (tx, rx) = mpsc::channel();
+    // Start reading before dropping the slave so early ConPTY output is not lost.
     spawn_reader(reader, tx.clone());
+    // Drop the slave after spawn so the master can observe EOF, matching
+    // portable-pty's examples. Leaving it open can stall ConPTY on Windows.
+    drop(pair.slave);
 
     let child = Arc::new(Mutex::new(child));
     let waiter = child.clone();
@@ -160,8 +165,16 @@ fn spawn_reader(mut reader: Box<dyn Read + Send>, tx: Sender<TermEvent>) {
             match reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    let text = strip_ansi(&String::from_utf8_lossy(&buf[..n]));
-                    if !text.is_empty() && tx.send(TermEvent::Output(text)).is_err() {
+                    let raw = String::from_utf8_lossy(&buf[..n]);
+                    let text = strip_ansi(&raw);
+                    // Keep a chunk even when it is only escapes so a later
+                    // fragment is not the only evidence the reader is alive.
+                    let payload = if text.is_empty() {
+                        raw.replace('\r', "")
+                    } else {
+                        text
+                    };
+                    if !payload.is_empty() && tx.send(TermEvent::Output(payload)).is_err() {
                         break;
                     }
                 }
@@ -180,22 +193,43 @@ pub fn strip_ansi(input: &str) -> String {
             match chars.peek() {
                 Some('[') => {
                     chars.next();
+                    let mut body = String::new();
+                    let mut complete = false;
                     for c in chars.by_ref() {
                         if c.is_ascii_alphabetic() {
+                            complete = true;
                             break;
                         }
+                        body.push(c);
+                    }
+                    if !complete {
+                        // Incomplete CSI: keep the bytes so a split read cannot
+                        // swallow the rest of the chunk.
+                        out.push('\u{1b}');
+                        out.push('[');
+                        out.push_str(&body);
                     }
                 }
                 Some(']') => {
                     chars.next();
+                    let mut body = String::new();
+                    let mut complete = false;
                     while let Some(c) = chars.next() {
                         if c == '\u{7}' {
+                            complete = true;
                             break;
                         }
                         if c == '\u{1b}' && chars.peek() == Some(&'\\') {
                             chars.next();
+                            complete = true;
                             break;
                         }
+                        body.push(c);
+                    }
+                    if !complete {
+                        out.push('\u{1b}');
+                        out.push(']');
+                        out.push_str(&body);
                     }
                 }
                 Some(_) => {
@@ -229,7 +263,14 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_osc_does_not_swallow_following_text() {
+        let raw = "\u{1b}]0;title-without-bel hello-rgide-pty";
+        assert!(strip_ansi(raw).contains("hello-rgide-pty"));
+    }
+
+    #[test]
     fn pty_echo_round_trip() {
+        let _guard = pty_test_lock();
         let session = if cfg!(windows) {
             TerminalSession::spawn_program(
                 Path::new("cmd.exe"),
@@ -251,6 +292,7 @@ mod tests {
 
     #[test]
     fn pty_accepts_stdin() {
+        let _guard = pty_test_lock();
         let session = if cfg!(windows) {
             TerminalSession::spawn_program(
                 Path::new("powershell.exe"),
@@ -277,6 +319,11 @@ mod tests {
             output.contains("typed-input"),
             "expected the PTY program to receive typed-input, got {output:?}"
         );
+    }
+
+    fn pty_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|poison| poison.into_inner())
     }
 
     fn collect_output(session: &TerminalSession, needle: &str, timeout: Duration) -> String {
