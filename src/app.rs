@@ -833,16 +833,9 @@ impl RgideApp {
         };
         let cwd = run_cwd(&path, self.workspace.root.as_ref());
         let mut breakpoints = Vec::new();
-        for open in &self.workspace.tabs {
-            let lines = self.breakpoints.lines(&open.path);
+        for (file, lines) in &self.breakpoints.files {
             if !lines.is_empty() {
-                breakpoints.push((open.path.clone(), lines));
-            }
-        }
-        if !breakpoints.iter().any(|(file, _)| file == &path) {
-            let lines = self.breakpoints.lines(&path);
-            if !lines.is_empty() {
-                breakpoints.push((path.clone(), lines));
+                breakpoints.push((PathBuf::from(file), lines.clone()));
             }
         }
         let launch = LaunchConfig {
@@ -903,7 +896,7 @@ impl RgideApp {
         cx.notify();
     }
 
-    fn poll_debug(&mut self, cx: &mut Context<Self>) {
+    fn poll_debug(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = self.debug.as_ref() else {
             return;
         };
@@ -943,8 +936,8 @@ impl RgideApp {
             if let Some((frames, vars)) = snapshot {
                 match frames {
                     Ok(frames) => {
-                        if let Some(frame) = frames.first() {
-                            self.highlight_debug_frame(frame, cx);
+                        if let Some(frame) = frames.first().cloned() {
+                            self.highlight_debug_frame(&frame, window, cx);
                         }
                         if let Some(vars) = vars {
                             self.debug_vars = vars;
@@ -967,20 +960,30 @@ impl RgideApp {
         cx.notify();
     }
 
-    fn highlight_debug_frame(&mut self, frame: &StackFrame, cx: &mut Context<Self>) {
-        let Some(path) = frame.path.as_ref() else {
+    fn highlight_debug_frame(
+        &mut self,
+        frame: &StackFrame,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = frame.path.clone() else {
             return;
         };
+        if !self.workspace.tabs.iter().any(|tab| tab.path == path) && path.is_file() {
+            self.open_path(path.clone(), window, cx);
+        }
         let row = frame.line.saturating_sub(1) as usize;
-        for (ix, tab) in self.workspace.tabs.iter().enumerate() {
-            if tab.path == *path || tab.path.file_name() == path.file_name() {
-                if let Some(chrome) = self.chrome.get(ix) {
-                    *chrome.debug_row.borrow_mut() = Some(row);
-                }
-                if let Some(editor) = self.editors.get(ix) {
-                    editor.update(cx, |_, cx| cx.notify());
-                }
+        for chrome in &self.chrome {
+            *chrome.debug_row.borrow_mut() = None;
+        }
+        if let Some(ix) = self.workspace.tabs.iter().position(|tab| tab.path == path) {
+            if let Some(chrome) = self.chrome.get(ix) {
+                *chrome.debug_row.borrow_mut() = Some(row);
             }
+            if let Some(editor) = self.editors.get(ix) {
+                editor.update(cx, |_, cx| cx.notify());
+            }
+            self.workspace.active = Some(ix);
         }
     }
 
@@ -1124,7 +1127,7 @@ impl RgideApp {
             }
         }
 
-        self.poll_debug(cx);
+        self.poll_debug(window, cx);
 
         if self.terminal_running || self.debug.is_some() {
             window.request_animation_frame();
