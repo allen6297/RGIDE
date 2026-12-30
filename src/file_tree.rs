@@ -99,4 +99,28 @@ mod tests {
         assert!(is_rosegold_file(&src.children[0].path));
         let _ = fs::remove_dir_all(root);
     }
+
+    #[test]
+    fn scans_nested_folders() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("rgide-nested-{nanos}"));
+        fs::create_dir_all(root.join("src").join("util")).unwrap();
+        fs::write(
+            root.join("src").join("util").join("greet.rg"),
+            "mod greet;\n",
+        )
+        .unwrap();
+        fs::write(root.join("main.rg"), "mod main;\n").unwrap();
+
+        let tree = scan_folder(&root);
+        let src = tree.children.iter().find(|n| n.name == "src").unwrap();
+        assert!(src.is_dir);
+        let util = src.children.iter().find(|n| n.name == "util").unwrap();
+        assert!(util.is_dir);
+        assert_eq!(util.children[0].name, "greet.rg");
+        let _ = fs::remove_dir_all(root);
+    }
 }

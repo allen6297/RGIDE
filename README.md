@@ -4,21 +4,38 @@ RGIDE is a standalone desktop editor for the [RoseGold](https://github.com/allen
 
 Windows is the primary target. Linux and macOS are supported.
 
-## Features (v1)
+## Features
 
-- Open a folder and browse a file tree
-- Tabs, open/save, dirty `*` indicator
+- Open a folder and browse an expandable nested file tree
+- Tabs, open/save/save all, new file, dirty `*` indicator
+- Tab close buttons use a close icon so they are not mistaken for unsaved markers
 - RoseGold syntax highlighting (vendored tree-sitter grammar from RoseGoldRust `890f606`)
+- Faint background tint for each `mod name { ... }` block; blocks with the same name share a color
+- Assign a custom module color in Settings; the choice is saved
+- File-level `mod name;` declarations are not tinted
 - LSP diagnostics, completion, hover, and go-to-definition via `rosegold lsp`
 - Format the current file
-- Non-blocking Run with streamed output and a Stop button
-- Missing compiler is reported in the UI instead of crashing
+- Run the current file in an integrated terminal so the program can read keyboard input
+- Git branch, explorer status marks, gutter change markers, and a Source Control panel to stage and commit
+- Folders that are not git repositories are reported in the UI
+- Icon toolbar, menu (New File, Save All, Settings), and toggles that animate the explorer and output panels
 
 The editor never runs `rg` (ripgrep). It looks for the compiler in this order:
 
-1. The path saved in RGIDE settings (`Compiler…`)
+1. The path saved in RGIDE settings (`Compiler…` or Settings)
 2. The `ROSEGOLD_RG` environment variable
 3. `rosegold` on `PATH`
+
+## Sample projects
+
+- `examples/hello/` — small two-file program
+- `examples/sample/` — nested folders (`src/util`, `src/math`), `mods.rg` with colored `mod` blocks, and `ask.rg` which reads a line from the terminal
+
+```bash
+cargo run --release -- examples/sample
+```
+
+Open `examples/sample/mods.rg` to see module tints. Open `examples/sample/ask.rg`, press Run, then type a name in the terminal and press Enter.
 
 ## Windows build and run
 
@@ -27,6 +44,7 @@ Install:
 - [Rust](https://rustup.rs) 1.100 or later (`rustup` MSVC toolchain)
 - Visual Studio 2022 Build Tools with the **Desktop development with C++** workload
 - CMake on `PATH`
+- Git on `PATH` for source-control features
 
 Install the RoseGold compiler (from a clone of RoseGoldRust):
 
@@ -52,7 +70,9 @@ set ROSEGOLD_RG=C:\Users\you\.cargo\bin\rosegold.exe
 target\release\rgide.exe
 ```
 
-Or click **Compiler…** in the toolbar and pick `rosegold.exe`. Settings are stored in `%APPDATA%\rgide\settings.json`.
+Or open **Settings** / **Compiler…** and pick `rosegold.exe`. Settings, including module colors, are stored in `%APPDATA%\rgide\settings.json`.
+
+The integrated terminal uses Windows ConPTY, so a program started with Run can read stdin.
 
 ## Linux and macOS
 
@@ -76,16 +96,22 @@ cargo install --path crates/rosegold-cli --bin rosegold
 cargo run --release -- examples/hello/main.rg
 ```
 
+On Linux and macOS, settings live in the platform config directory under `rgide/settings.json`.
+
 ## Shortcuts
 
 | Action | Shortcut |
 | --- | --- |
+| New file | Ctrl+N |
 | Open file | Ctrl+O |
 | Open folder | Ctrl+Shift+O |
 | Save | Ctrl+S |
+| Save all | Ctrl+Shift+S |
 | Format | Shift+Alt+F |
 | Run | F5 or Ctrl+R |
 | Stop | Shift+F5 |
+| Toggle explorer | Ctrl+B |
+| Toggle output / terminal | Ctrl+J |
 | Find | Ctrl+F |
 | Go to definition | F12 |
 
