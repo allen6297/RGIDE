@@ -1,0 +1,42 @@
+use gpui::*;
+use gpui_component::{Theme, ThemeMode};
+use gpui_kit_assets::Assets;
+use rgide::app::{self, open_main_window};
+use rgide::highlight::register_rosegold;
+use rgide::launch::parse_args;
+
+fn main() {
+    let launch = parse_args(std::env::args().skip(1));
+
+    gpui_platform::application()
+        .with_assets(Assets)
+        .run(move |cx| {
+            gpui_component::init(cx);
+            register_rosegold();
+            Theme::change(ThemeMode::Dark, None, cx);
+            cx.activate(true);
+
+            // `KeyBinding::new` does not resolve the `secondary-` alias, so bind
+            // both Ctrl and Cmd. Ctrl is the Windows/Linux shortcut; Cmd is macOS.
+            cx.bind_keys([
+                KeyBinding::new("ctrl-shift-o", app::OpenFolder, None),
+                KeyBinding::new("cmd-shift-o", app::OpenFolder, None),
+                KeyBinding::new("ctrl-o", app::OpenFile, None),
+                KeyBinding::new("cmd-o", app::OpenFile, None),
+                KeyBinding::new("ctrl-s", app::Save, None),
+                KeyBinding::new("cmd-s", app::Save, None),
+                KeyBinding::new("shift-alt-f", app::Format, None),
+                KeyBinding::new("f5", app::Run, None),
+                KeyBinding::new("ctrl-r", app::Run, None),
+                KeyBinding::new("cmd-r", app::Run, None),
+                KeyBinding::new("shift-f5", app::Stop, None),
+                KeyBinding::new("ctrl-q", app::Quit, None),
+                KeyBinding::new("cmd-q", app::Quit, None),
+                KeyBinding::new("f12", gpui_component::input::GoToDefinition, Some("Input")),
+            ]);
+
+            cx.on_action(|_: &app::Quit, cx| cx.quit());
+
+            open_main_window(launch, cx);
+        });
+}
