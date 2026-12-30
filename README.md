@@ -19,6 +19,7 @@ Windows is the primary target. Linux and macOS are supported.
 - Git branch, explorer status marks, gutter change markers, and a Source Control panel to stage and commit
 - Folders that are not git repositories are reported in the UI
 - Icon toolbar, menu (New File, Save All, Settings), and toggles that animate the explorer and output panels
+- Drag the explorer's right edge or the bottom panel's top edge to resize; hide and show restore the size you chose
 
 The editor never runs `rg` (ripgrep). It looks for the compiler in this order:
 
@@ -29,13 +30,15 @@ The editor never runs `rg` (ripgrep). It looks for the compiler in this order:
 ## Sample projects
 
 - `examples/hello/` — small two-file program
-- `examples/sample/` — nested folders (`src/util`, `src/math`), `mods.rg` with colored `mod` blocks, and `ask.rg` which reads a line from the terminal
+- `examples/sample/` — nested folder modules (`src/hello`, `src/math/add`, `src/util/greet`), `mods.rg` with colored `mod` blocks, and `ask.rg` which reads a line from the terminal
 
 ```bash
 cargo run --release -- examples/sample
 ```
 
-Open `examples/sample/mods.rg` to see module tints. Open `examples/sample/ask.rg`, press Run, then type a name in the terminal and press Enter.
+Open `examples/sample/mods.rg` to see module tints. Open `examples/sample/ask.rg`, press Run, then type a name in the terminal and press Enter. Nested imports use folder modules (`import src.math.add` loads `src/math/add/lib.rg`).
+
+Run links a native binary with `rosegold llvm --link` when `clang` is available, then starts that program in the terminal. Native `print` flushes stdout, so prompts appear before input. `rosegold run` currently keeps interpreter output until the process exits; RGIDE falls back to that command if linking fails. Collapsed explorer folders stay collapsed across git refreshes, tab switches, and panel toggles. Drag a panel edge to resize it; hiding and showing the panel restores that size.
 
 ## Windows build and run
 
