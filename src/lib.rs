@@ -8,6 +8,7 @@ pub mod explorer;
 pub mod file_tree;
 pub mod git;
 pub mod grammar;
+pub mod gutter;
 pub mod highlight;
 pub mod hints;
 pub mod launch;

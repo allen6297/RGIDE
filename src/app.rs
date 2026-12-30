@@ -10,6 +10,7 @@ use crate::explorer::FolderExpansion;
 use crate::file_tree::{self, FsNode};
 use crate::git::{self, FileStatus, GutterMark, RepoState};
 use crate::grammar::LANGUAGE_NAME;
+use crate::gutter::{self, RowSlot};
 use crate::hints;
 use crate::launch::Launch;
 use crate::lsp::client::{LspClient, diagnostic_char_range};
@@ -21,6 +22,7 @@ use crate::terminal::{TermEvent, TerminalSession};
 use crate::text::{read_normalized, write_with_ending};
 use crate::uri::{path_to_uri, uri_to_path};
 use crate::workspace::Workspace;
+use gpui::PromptLevel;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_component::Disableable;
@@ -29,11 +31,12 @@ use gpui_component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerSta
 use gpui_component::highlighter::{Diagnostic as EditorDiagnostic, DiagnosticSeverity};
 use gpui_component::input::{
     CompletionProvider, DefinitionProvider, Editor, EditorState, GutterDecoration,
-    GutterDecorationCollection, HoverProvider, InlayHintProvider, Input, InputEvent, InputState,
-    LineDecoration, LineDecorationCollection, LineDecorationProvider, Position, Rope, TabSize,
+    GutterDecorationCollection, HoverProvider, InlayHintProvider, Input, InputEvent, InputHit,
+    InputHitArea, InputState, LineDecoration, LineDecorationCollection, LineDecorationProvider,
+    Position, Rope, TabSize,
 };
 use gpui_component::list::ListItem;
-use gpui_component::menu::{DropdownMenu as _, PopupMenu};
+use gpui_component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_component::status_bar::StatusBar;
 use gpui_component::tree::{TreeEvent, TreeItem, TreeState, tree};
 use gpui_component::{ActiveTheme, IconName, Root, Sizable, TitleBar, h_flex, v_flex};
@@ -42,7 +45,7 @@ use lsp_types::{CompletionContext, CompletionResponse, Hover, LocationLink, Show
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -63,7 +66,10 @@ actions!(
         ToggleOutput,
         OpenSettings,
         ToggleBreakpoint,
-        Debug
+        ClearBreakpoints,
+        Debug,
+        CopyTerminal,
+        ClearTerminal
     ]
 );
 
@@ -173,6 +179,11 @@ pub struct RgideApp {
     poll_armed: bool,
     folder_expansion: FolderExpansion,
     breakpoints: BreakpointStore,
+    gutter_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    gutter_menu_line: Rc<std::cell::Cell<Option<usize>>>,
+    git_refreshing: bool,
+    git_refresh_again: bool,
+    run_starting: bool,
     debug: Option<DebugSession>,
     debug_output: String,
     debug_stack: Vec<StackFrame>,
@@ -227,6 +238,11 @@ impl RgideApp {
             poll_armed: false,
             folder_expansion: FolderExpansion::default(),
             breakpoints: BreakpointStore::load(),
+            gutter_bounds: Rc::new(RefCell::new(None)),
+            gutter_menu_line: Rc::new(std::cell::Cell::new(None)),
+            git_refreshing: false,
+            git_refresh_again: false,
+            run_starting: false,
             debug: None,
             debug_output: String::new(),
             debug_stack: Vec::new(),
@@ -388,27 +404,47 @@ impl RgideApp {
     }
 
     fn reload_tree(&mut self, cx: &mut Context<Self>) {
-        let Some(folder) = self.workspace.root.clone() else {
-            return;
-        };
-        let items = tree_items(
-            &file_tree::scan_folder(&folder),
-            &self.git,
-            &folder,
-            &self.folder_expansion,
-        );
-        self.tree_state.update(cx, |state, cx| {
-            state.set_items(items, cx);
-        });
+        self.refresh_git(cx);
     }
 
     fn refresh_git(&mut self, cx: &mut Context<Self>) {
-        self.git = match self.workspace.root.as_deref() {
-            Some(root) => git::inspect(root),
-            None => RepoState::NotARepo,
-        };
-        self.reload_tree(cx);
-        self.refresh_active_decorations(cx);
+        if self.git_refreshing {
+            self.git_refresh_again = true;
+            return;
+        }
+        self.git_refreshing = true;
+        let root = self.workspace.root.clone();
+        let expansion = self.folder_expansion.clone();
+        cx.spawn(async move |this, cx| {
+            let scanned = cx
+                .background_spawn(async move {
+                    let git = match root.as_deref() {
+                        Some(root) => git::inspect(root),
+                        None => RepoState::NotARepo,
+                    };
+                    let scanned = root.as_ref().map(|folder| file_tree::scan_folder(folder));
+                    (git, scanned, root, expansion)
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.git = scanned.0;
+                if let (Some(node), Some(folder)) = (scanned.1, scanned.2) {
+                    let items = tree_items(&node, &this.git, &folder, &scanned.3);
+                    this.tree_state.update(cx, |state, cx| {
+                        state.set_items(items, cx);
+                    });
+                }
+                this.refresh_active_decorations(cx);
+                this.git_refreshing = false;
+                if this.git_refresh_again {
+                    this.git_refresh_again = false;
+                    this.refresh_git(cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
@@ -502,36 +538,28 @@ impl RgideApp {
         self.attach_lsp_to_editor(&editor, path.clone(), cx);
         self.attach_hints(&editor, path.clone(), cx);
 
-        let path_for_sub = path.clone();
         let subscription = cx.subscribe_in(&editor, window, {
             move |this, state, event: &InputEvent, _window, cx| {
                 if !matches!(event, InputEvent::Change) {
                     return;
                 }
+                let Some(ix) = this.editors.iter().position(|editor| editor == state) else {
+                    return;
+                };
+                let Some(path) = this.workspace.tabs.get(ix).map(|tab| tab.path.clone()) else {
+                    return;
+                };
                 let value = state.read(cx).value().to_string();
-                if let Some(tab) = this
-                    .workspace
-                    .tabs
-                    .iter_mut()
-                    .find(|tab| tab.path == path_for_sub)
-                {
+                if let Some(tab) = this.workspace.tabs.get_mut(ix) {
                     let previous = tab.current_text.clone();
                     tab.current_text = value.clone();
-                    this.breakpoints
-                        .follow_edit(&path_for_sub, &previous, &value);
+                    this.breakpoints.follow_edit(&path, &previous, &value);
                     let _ = this.breakpoints.save();
                 }
                 if let Some(lsp) = &this.lsp {
-                    let _ = lsp.sync_document(&path_for_sub, &value);
+                    let _ = lsp.sync_document(&path, &value);
                 }
-                if let Some(ix) = this
-                    .workspace
-                    .tabs
-                    .iter()
-                    .position(|tab| tab.path == path_for_sub)
-                {
-                    this.refresh_chrome(ix, cx);
-                }
+                this.refresh_chrome(ix, cx);
                 cx.notify();
             }
         });
@@ -646,42 +674,61 @@ impl RgideApp {
         };
         self.save_active(cx);
         let path = self.workspace.tabs[ix].path.clone();
-        let formatted = if let Some(lsp) = &self.lsp {
-            let text = self.workspace.tabs[ix].current_text.clone();
-            lsp.format(&path, &text).ok().flatten()
-        } else {
-            None
-        };
-        let formatted = formatted.or_else(|| {
-            let output = fmt_command(&found.path, &path).output().ok()?;
-            if output.status.success() {
-                String::from_utf8(output.stdout).ok()
-            } else {
-                None
-            }
-        });
-        let Some(formatted) = formatted else {
-            self.status = "Format failed".into();
-            cx.notify();
-            return;
-        };
-        if let Some(editor) = self.editors.get(ix) {
-            editor.update(cx, |state, cx| {
-                state.set_value(formatted.clone(), window, cx);
-            });
-            let value = editor.read(cx).value().to_string();
-            self.workspace.tabs[ix].current_text = value;
-        } else {
-            self.workspace.tabs[ix].current_text = formatted;
-        }
-        self.save_active(cx);
-        self.status = format!("Formatted {}", path.display());
-        self.refresh_chrome(ix, cx);
+        let text = self.workspace.tabs[ix].current_text.clone();
+        let lsp = self.lsp.clone();
+        self.status = "Formatting…".into();
         cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let formatted = cx
+                .background_spawn({
+                    let path = path.clone();
+                    async move {
+                        if let Some(lsp) = lsp
+                            && let Ok(Some(formatted)) = lsp.format(&path, &text)
+                        {
+                            return Some(formatted);
+                        }
+                        let output = fmt_command(&found.path, &path).output().ok()?;
+                        if output.status.success() {
+                            String::from_utf8(output.stdout).ok()
+                        } else {
+                            None
+                        }
+                    }
+                })
+                .await;
+            cx.update(|window, cx| {
+                this.update(cx, |this, cx| {
+                    let Some(formatted) = formatted else {
+                        this.status = "Format failed".into();
+                        cx.notify();
+                        return;
+                    };
+                    if let Some(editor) = this.editors.get(ix) {
+                        editor.update(cx, |state, cx| {
+                            state.set_value(formatted.clone(), window, cx);
+                        });
+                        let value = editor.read(cx).value().to_string();
+                        if let Some(tab) = this.workspace.tabs.get_mut(ix) {
+                            tab.current_text = value;
+                        }
+                    } else if let Some(tab) = this.workspace.tabs.get_mut(ix) {
+                        tab.current_text = formatted;
+                    }
+                    this.save_active(cx);
+                    this.status = format!("Formatted {}", path.display());
+                    this.refresh_chrome(ix, cx);
+                    cx.notify();
+                })
+                .ok();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn run_active(&mut self, cx: &mut Context<Self>) {
-        if self.terminal_running {
+        if self.terminal_running || self.run_starting {
             self.status = "A program is already running".into();
             cx.notify();
             return;
@@ -712,16 +759,35 @@ impl RgideApp {
         self.terminal_exit_reported = false;
         self.show_output = true;
         self.bottom_tab = BottomTab::Terminal;
-        match start_run_session(&found.path, &path, &cwd) {
-            Ok((session, banner)) => {
-                self.terminal_output = banner;
-                self.terminal = Some(session);
-                self.terminal_running = true;
-                self.status = "Running…".into();
-            }
-            Err(err) => self.status = err,
-        }
+        self.run_starting = true;
+        self.status = "Starting…".into();
         cx.notify();
+        let compiler = found.path.clone();
+        cx.spawn(async move |this, cx| {
+            let started = cx
+                .background_spawn({
+                    let compiler = compiler.clone();
+                    let path = path.clone();
+                    let cwd = cwd.clone();
+                    async move { start_run_session(&compiler, &path, &cwd) }
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.run_starting = false;
+                match started {
+                    Ok((session, banner)) => {
+                        this.terminal_output = banner;
+                        this.terminal = Some(session);
+                        this.terminal_running = true;
+                        this.status = "Running…".into();
+                    }
+                    Err(err) => this.status = err,
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn start_shell(&mut self, cx: &mut Context<Self>) {
@@ -1243,6 +1309,191 @@ impl RgideApp {
         .detach();
     }
 
+    fn close_other_tabs(&mut self, keep: usize, cx: &mut Context<Self>) {
+        let mut ix = self.workspace.tabs.len();
+        while ix > 0 {
+            ix -= 1;
+            if ix != keep {
+                self.close_tab(ix, cx);
+            }
+        }
+    }
+
+    fn close_all_tabs(&mut self, cx: &mut Context<Self>) {
+        while !self.workspace.tabs.is_empty() {
+            self.close_tab(self.workspace.tabs.len() - 1, cx);
+        }
+    }
+
+    fn open_explorer_item(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if path.is_dir() {
+            let id = path.to_string_lossy().into_owned();
+            let expanded = self.folder_expansion.is_expanded(&id);
+            self.folder_expansion.set_expanded(id, !expanded);
+            self.reload_tree(cx);
+            cx.notify();
+            return;
+        }
+        self.open_path(path, window, cx);
+    }
+
+    fn prompt_new_entry(
+        &mut self,
+        path: PathBuf,
+        folder: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let directory = if path.is_dir() {
+            path
+        } else {
+            path.parent().map(Path::to_path_buf).unwrap_or(path)
+        };
+        let suggested = if folder { "folder" } else { "untitled.rg" };
+        let rx = cx.prompt_for_new_path(&directory, Some(suggested));
+        let view = cx.entity();
+        cx.spawn_in(window, async move |_, window| {
+            let path = rx.await.ok()?.ok()??;
+            window
+                .update(|window, cx| {
+                    view.update(cx, |this, cx| {
+                        let created = if folder {
+                            std::fs::create_dir_all(&path)
+                        } else {
+                            std::fs::write(&path, "")
+                        };
+                        if let Err(err) = created {
+                            this.status = format!("Could not create {}: {err}", path.display());
+                            cx.notify();
+                            return;
+                        }
+                        if !folder {
+                            this.open_path(path, window, cx);
+                        }
+                        this.reload_tree(cx);
+                        this.refresh_git(cx);
+                    });
+                })
+                .ok()
+        })
+        .detach();
+    }
+
+    fn prompt_rename(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let directory = path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| path.clone());
+        let suggested = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("renamed");
+        let rx = cx.prompt_for_new_path(&directory, Some(suggested));
+        let view = cx.entity();
+        cx.spawn_in(window, async move |_, window| {
+            let dest = rx.await.ok()?.ok()??;
+            window
+                .update(|window, cx| {
+                    view.update(cx, |this, cx| this.rename_path(path, dest, window, cx));
+                })
+                .ok()
+        })
+        .detach();
+    }
+
+    fn rename_path(
+        &mut self,
+        from: PathBuf,
+        to: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if from == to {
+            return;
+        }
+        if let Err(err) = std::fs::rename(&from, &to) {
+            self.status = format!("Could not rename {}: {err}", from.display());
+            cx.notify();
+            return;
+        }
+        self.workspace.rename_path(&from, &to);
+        self.breakpoints.rename_path(&from, &to);
+        let _ = self.breakpoints.save();
+        if let Some(lsp) = &self.lsp {
+            for tab in &self.workspace.tabs {
+                if tab.path.starts_with(&to) || tab.path == to {
+                    let _ = lsp.sync_document(&tab.path, &tab.current_text);
+                }
+            }
+        }
+        for (ix, editor) in self.editors.iter().enumerate() {
+            if let Some(tab) = self.workspace.tabs.get(ix) {
+                self.attach_lsp_to_editor(editor, tab.path.clone(), cx);
+                self.attach_hints(editor, tab.path.clone(), cx);
+            }
+        }
+        let _ = window;
+        self.status = format!("Renamed to {}", to.display());
+        self.reload_tree(cx);
+        self.refresh_git(cx);
+        cx.notify();
+    }
+
+    fn confirm_delete(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("this item");
+        let rx = window.prompt(
+            PromptLevel::Warning,
+            &format!("Delete {name}?"),
+            Some("This cannot be undone."),
+            &["Delete", "Cancel"],
+            cx,
+        );
+        let view = cx.entity();
+        cx.spawn_in(window, async move |_, window| {
+            let answer = rx.await.ok()?;
+            if answer != 0 {
+                return None;
+            }
+            window
+                .update(|_, cx| {
+                    view.update(cx, |this, cx| this.delete_path(path, cx));
+                })
+                .ok()
+        })
+        .detach();
+    }
+
+    fn delete_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let result = if path.is_dir() {
+            std::fs::remove_dir_all(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
+        if let Err(err) = result {
+            self.status = format!("Could not delete {}: {err}", path.display());
+            cx.notify();
+            return;
+        }
+        let closed = self.workspace.close_under(&path);
+        for ix in closed {
+            if ix < self.editors.len() {
+                self.editors.remove(ix);
+            }
+            if ix < self.chrome.len() {
+                self.chrome.remove(ix);
+            }
+        }
+        self.breakpoints.remove_path(&path);
+        let _ = self.breakpoints.save();
+        self.status = format!("Deleted {}", path.display());
+        self.reload_tree(cx);
+        self.refresh_git(cx);
+        cx.notify();
+    }
+
     fn close_tab(&mut self, ix: usize, cx: &mut Context<Self>) {
         if ix >= self.workspace.tabs.len() {
             return;
@@ -1530,6 +1781,181 @@ impl DefinitionProvider for RoseLsp {
     }
 }
 
+fn gutter_slots(state: &EditorState, gutter_top: Option<f32>, line_height: f32) -> Vec<RowSlot> {
+    let Some(gutter_top) = gutter_top else {
+        return Vec::new();
+    };
+    let Some(range) = state.visible_row_range() else {
+        return Vec::new();
+    };
+    range
+        .filter_map(|line| {
+            let bounds = state.row_bounds(line)?;
+            Some(gutter::slot_from_row(
+                line,
+                f32::from(bounds.origin.y),
+                f32::from(bounds.size.height),
+                gutter_top,
+                line_height,
+            ))
+        })
+        .collect()
+}
+
+fn editor_menu(
+    mut menu: gpui_component::native_menu::NativeMenu,
+    editor: &Entity<EditorState>,
+    menu_line: &Rc<std::cell::Cell<Option<usize>>>,
+    rosegold: bool,
+    cx: &App,
+) -> gpui_component::native_menu::NativeMenu {
+    let state = editor.read(cx);
+    if let Some(InputHit {
+        area: InputHitArea::Gutter { .. },
+        row: Some(row),
+        ..
+    }) = state.context_menu_hit()
+    {
+        menu_line.set(Some(row));
+        return menu
+            .menu("Toggle Breakpoint", Box::new(ToggleBreakpoint))
+            .menu("Clear All Breakpoints", Box::new(ClearBreakpoints));
+    }
+    let caps = state.context_menu_capabilities();
+    let editable = caps.is_editable();
+    menu = menu
+        .menu_with_disabled(
+            "Cut",
+            !(editable && caps.is_copyable()),
+            Box::new(gpui_component::input::Cut),
+        )
+        .menu_with_disabled(
+            "Copy",
+            !caps.is_copyable(),
+            Box::new(gpui_component::input::Copy),
+        )
+        .menu_with_disabled("Paste", !editable, Box::new(gpui_component::input::Paste))
+        .menu_with_disabled(
+            "Go to Definition",
+            !caps.has_definition(),
+            Box::new(gpui_component::input::GoToDefinition),
+        );
+    if rosegold {
+        menu = menu
+            .separator()
+            .menu("Format", Box::new(Format))
+            .menu("Run", Box::new(Run))
+            .menu("Debug", Box::new(Debug));
+    }
+    menu
+}
+
+fn tab_menu(menu: PopupMenu, view: Entity<RgideApp>, ix: usize, path: PathBuf) -> PopupMenu {
+    menu.item(PopupMenuItem::new("Close").on_click({
+        let view = view.clone();
+        move |_, _, cx| {
+            view.update(cx, |this, cx| this.close_tab(ix, cx));
+        }
+    }))
+    .item(PopupMenuItem::new("Close Others").on_click({
+        let view = view.clone();
+        move |_, _, cx| {
+            view.update(cx, |this, cx| this.close_other_tabs(ix, cx));
+        }
+    }))
+    .item(PopupMenuItem::new("Close All").on_click({
+        let view = view.clone();
+        move |_, _, cx| {
+            view.update(cx, |this, cx| this.close_all_tabs(cx));
+        }
+    }))
+    .item(PopupMenuItem::new("Copy Path").on_click(move |_, _, cx| {
+        cx.write_to_clipboard(ClipboardItem::new_string(path.display().to_string()));
+    }))
+}
+
+fn explorer_menu(menu: PopupMenu, view: Entity<RgideApp>, id: String, folder: bool) -> PopupMenu {
+    let path = PathBuf::from(&id);
+    let rg = !folder && file_tree::is_rosegold_file(&path);
+    let mut menu = menu
+        .item(PopupMenuItem::new("Open").on_click({
+            let view = view.clone();
+            let path = path.clone();
+            move |_, window, cx| {
+                view.update(cx, |this, cx| {
+                    this.open_explorer_item(path.clone(), window, cx)
+                });
+            }
+        }))
+        .item(PopupMenuItem::new("New File").on_click({
+            let view = view.clone();
+            let path = path.clone();
+            move |_, window, cx| {
+                view.update(cx, |this, cx| {
+                    this.prompt_new_entry(path.clone(), false, window, cx)
+                });
+            }
+        }))
+        .item(PopupMenuItem::new("New Folder").on_click({
+            let view = view.clone();
+            let path = path.clone();
+            move |_, window, cx| {
+                view.update(cx, |this, cx| {
+                    this.prompt_new_entry(path.clone(), true, window, cx)
+                });
+            }
+        }))
+        .item(PopupMenuItem::new("Rename").on_click({
+            let view = view.clone();
+            let path = path.clone();
+            move |_, window, cx| {
+                view.update(cx, |this, cx| this.prompt_rename(path.clone(), window, cx));
+            }
+        }))
+        .item(PopupMenuItem::new("Delete").on_click({
+            let view = view.clone();
+            let path = path.clone();
+            move |_, window, cx| {
+                view.update(cx, |this, cx| this.confirm_delete(path.clone(), window, cx));
+            }
+        }))
+        .item(PopupMenuItem::new("Copy Path").on_click({
+            let path = path.clone();
+            move |_, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(path.display().to_string()));
+            }
+        }))
+        .item(PopupMenuItem::new("Reveal in File Manager").on_click({
+            let path = path.clone();
+            move |_, _, cx| {
+                cx.reveal_path(&path);
+            }
+        }));
+    if rg {
+        menu = menu
+            .item(PopupMenuItem::new("Run").on_click({
+                let view = view.clone();
+                let path = path.clone();
+                move |_, window, cx| {
+                    view.update(cx, |this, cx| {
+                        this.open_path(path.clone(), window, cx);
+                        this.run_active(cx);
+                    });
+                }
+            }))
+            .item(PopupMenuItem::new("Debug").on_click({
+                let view = view.clone();
+                move |_, window, cx| {
+                    view.update(cx, |this, cx| {
+                        this.open_path(path.clone(), window, cx);
+                        this.start_debug(cx);
+                    });
+                }
+            }));
+    }
+    menu
+}
+
 fn absolutize(path: PathBuf) -> PathBuf {
     let joined = if path.is_absolute() {
         path
@@ -1674,6 +2100,12 @@ fn status_color(status: FileStatus) -> Hsla {
 impl Render for RgideApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.poll_background(window, cx);
+        if self.gutter_bounds.borrow().is_none() && self.active_editor().is_some() {
+            let view = cx.entity();
+            window.on_next_frame(move |_, cx| {
+                view.update(cx, |_, cx| cx.notify());
+            });
+        }
 
         let compiler_ok = matches!(self.compiler, CompilerLookup::Found(_));
         let running = self.terminal_running || self.debug.is_some();
@@ -1704,11 +2136,30 @@ impl Render for RgideApp {
             .on_action(cx.listener(|this, _: &Format, window, cx| this.format_active(window, cx)))
             .on_action(cx.listener(|this, _: &Run, _, cx| this.run_active(cx)))
             .on_action(cx.listener(|this, _: &Stop, _, cx| this.stop_run(cx)))
-            .on_action(
-                cx.listener(|this, _: &ToggleBreakpoint, _, cx| {
-                    this.toggle_breakpoint_at_cursor(cx)
-                }),
-            )
+            .on_action(cx.listener(|this, _: &ToggleBreakpoint, _, cx| {
+                if let Some(line) = this.gutter_menu_line.get() {
+                    this.gutter_menu_line.set(None);
+                    this.toggle_breakpoint_line(line, cx);
+                } else {
+                    this.toggle_breakpoint_at_cursor(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ClearBreakpoints, _, cx| {
+                this.breakpoints.clear_all();
+                let _ = this.breakpoints.save();
+                this.status = "Cleared breakpoints".into();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &CopyTerminal, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(this.terminal_output.clone()));
+                this.status = "Copied terminal output".into();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ClearTerminal, _, cx| {
+                this.terminal_output.clear();
+                this.status = "Terminal cleared".into();
+                cx.notify();
+            }))
             .on_action(cx.listener(|this, _: &Debug, _, cx| this.start_debug(cx)))
             .on_action(
                 cx.listener(|this, _: &SetCompiler, window, cx| this.prompt_compiler(window, cx)),
@@ -1815,6 +2266,7 @@ impl RgideApp {
             .child(
                 Button::new("menu")
                     .ghost()
+                    .cursor_pointer()
                     .small()
                     .icon(IconName::Menu)
                     .tooltip("Menu")
@@ -1828,6 +2280,7 @@ impl RgideApp {
             .child(
                 Button::new("open-folder")
                     .ghost()
+                    .cursor_pointer()
                     .small()
                     .icon(IconName::FolderOpen)
                     .tooltip("Open Folder")
@@ -1838,6 +2291,7 @@ impl RgideApp {
             .child(
                 Button::new("open-file")
                     .ghost()
+                    .cursor_pointer()
                     .small()
                     .icon(IconName::File)
                     .tooltip("Open File")
@@ -1846,6 +2300,7 @@ impl RgideApp {
             .child(
                 Button::new("save")
                     .ghost()
+                    .cursor_pointer()
                     .small()
                     .icon(IconName::Check)
                     .tooltip("Save")
@@ -1854,6 +2309,7 @@ impl RgideApp {
             .child(
                 Button::new("format")
                     .ghost()
+                    .cursor_pointer()
                     .small()
                     .label("Format")
                     .disabled(!compiler_ok)
@@ -1862,6 +2318,7 @@ impl RgideApp {
             .child(
                 Button::new("run")
                     .primary()
+                    .cursor_pointer()
                     .small()
                     .icon(IconName::Play)
                     .tooltip("Run")
@@ -1871,6 +2328,7 @@ impl RgideApp {
             .child(
                 Button::new("debug")
                     .ghost()
+                    .cursor_pointer()
                     .small()
                     .label("Debug")
                     .tooltip("Start debugging")
@@ -1881,6 +2339,7 @@ impl RgideApp {
                 this.child(
                     Button::new("debug-continue")
                         .ghost()
+                        .cursor_pointer()
                         .small()
                         .label("Continue")
                         .disabled(!self.debug_stopped)
@@ -1891,6 +2350,7 @@ impl RgideApp {
                 .child(
                     Button::new("debug-pause")
                         .ghost()
+                        .cursor_pointer()
                         .small()
                         .label("Pause")
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -1900,6 +2360,7 @@ impl RgideApp {
                 .child(
                     Button::new("debug-step")
                         .ghost()
+                        .cursor_pointer()
                         .small()
                         .label("Step Over")
                         .disabled(!self.debug_stopped)
@@ -1910,6 +2371,7 @@ impl RgideApp {
                 .child(
                     Button::new("debug-in")
                         .ghost()
+                        .cursor_pointer()
                         .small()
                         .label("Step In")
                         .disabled(!self.debug_stopped)
@@ -1920,6 +2382,7 @@ impl RgideApp {
                 .child(
                     Button::new("debug-out")
                         .ghost()
+                        .cursor_pointer()
                         .small()
                         .label("Step Out")
                         .disabled(!self.debug_stopped)
@@ -1931,6 +2394,7 @@ impl RgideApp {
             .child(
                 Button::new("stop")
                     .danger()
+                    .cursor_pointer()
                     .small()
                     .icon(IconName::Square)
                     .tooltip("Stop")
@@ -1940,6 +2404,7 @@ impl RgideApp {
             .child(
                 Button::new("toggle-explorer")
                     .ghost()
+                    .cursor_pointer()
                     .small()
                     .icon(if self.show_explorer {
                         IconName::PanelLeftClose
@@ -1952,6 +2417,7 @@ impl RgideApp {
             .child(
                 Button::new("toggle-output")
                     .ghost()
+                    .cursor_pointer()
                     .small()
                     .icon(if self.show_output {
                         IconName::PanelBottom
@@ -1964,6 +2430,7 @@ impl RgideApp {
             .child(
                 Button::new("compiler")
                     .ghost()
+                    .cursor_pointer()
                     .small()
                     .icon(IconName::Settings2)
                     .tooltip("Compiler…")
@@ -2061,6 +2528,7 @@ impl RgideApp {
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let view = cx.entity();
+        let menu_view = view.clone();
         let git = self.git.clone();
         let root = self.workspace.root.clone();
         v_flex()
@@ -2110,6 +2578,7 @@ impl RgideApp {
                                 .and_then(|root| git.status_for(root, &path).map(status_color));
                             ListItem::new(ix)
                                 .w_full()
+                                .cursor_pointer()
                                 .rounded(cx.theme().radius)
                                 .py_0p5()
                                 .px_2()
@@ -2135,7 +2604,18 @@ impl RgideApp {
                 )
                 .text_sm()
                 .p_1()
-                .h_full(),
+                .h_full()
+                .context_menu({
+                    let view = menu_view.clone();
+                    move |_, entry, menu, _, _| {
+                        explorer_menu(
+                            menu,
+                            view.clone(),
+                            entry.item().id.to_string(),
+                            entry.is_folder(),
+                        )
+                    }
+                }),
             )
     }
 
@@ -2165,10 +2645,15 @@ impl RgideApp {
                     .items_center()
                     .cursor_pointer()
                     .when(active, |this| this.bg(cx.theme().tab_active))
+                    .when(!active, |this| {
+                        this.hover(|this| this.bg(cx.theme().accent))
+                    })
+                    .active(|this| this.opacity(0.8))
                     .child(div().text_sm().child(tab.title()))
                     .child(
                         Button::new(("close", ix))
                             .ghost()
+                            .cursor_pointer()
                             .small()
                             .compact()
                             .icon(IconName::Close)
@@ -2181,7 +2666,12 @@ impl RgideApp {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.workspace.active = Some(ix);
                         cx.notify();
-                    })),
+                    }))
+                    .context_menu({
+                        let view = cx.entity();
+                        let path = tab.path.clone();
+                        move |menu, _, _| tab_menu(menu, view.clone(), ix, path.clone())
+                    }),
             );
         }
         row
@@ -2189,6 +2679,13 @@ impl RgideApp {
 
     fn render_editor(&self, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(editor) = self.active_editor() {
+            let menu_editor = editor.clone();
+            let menu_line = self.gutter_menu_line.clone();
+            let rosegold = self
+                .workspace
+                .active_tab()
+                .map(|tab| file_tree::is_rosegold_file(&tab.path))
+                .unwrap_or(false);
             h_flex()
                 .size_full()
                 .child(self.render_gutter(cx))
@@ -2199,7 +2696,10 @@ impl RgideApp {
                             .p_0()
                             .h_full()
                             .font_family(cx.theme().mono_font_family.clone())
-                            .text_size(cx.theme().mono_font_size),
+                            .text_size(cx.theme().mono_font_size)
+                            .context_menu(move |menu, _, cx| {
+                                editor_menu(menu, &menu_editor, &menu_line, rosegold, cx)
+                            }),
                     ),
                 )
                 .into_any_element()
@@ -2223,8 +2723,7 @@ impl RgideApp {
             return div().into_any_element();
         };
         let state = editor.read(cx);
-        let line_height = state.line_height().unwrap_or(px(20.));
-        let scroll_y = state.scroll_offset().y;
+        let line_height = state.line_height().unwrap_or(px(0.));
         let text = tab.current_text.clone();
         let path = tab.path.clone();
         let mains = hints::main_lines(&text);
@@ -2234,21 +2733,32 @@ impl RgideApp {
             .as_ref()
             .map(|lsp| lsp.diagnostics_for(&path_to_uri(&path)))
             .unwrap_or_default();
-        let line_count = text.lines().count().max(1);
+        let gutter_top = self
+            .gutter_bounds
+            .borrow()
+            .map(|bounds| f32::from(bounds.origin.y));
+        let slots = gutter_slots(state, gutter_top, f32::from(line_height));
+        let bounds_slot = self.gutter_bounds.clone();
+        let menu_line = self.gutter_menu_line.clone();
         let mut column = div()
             .id("debug-gutter")
             .w(px(28.))
             .h_full()
             .overflow_hidden()
             .bg(cx.theme().background)
-            .relative();
-        let height: f32 = line_height.into();
-        let scroll: f32 = scroll_y.into();
-        for line in 0..line_count {
-            let top = line as f32 * height - scroll;
-            if top + height < 0. || top > 2000. {
-                continue;
-            }
+            .relative()
+            .child(
+                canvas(
+                    move |bounds, _, _| {
+                        *bounds_slot.borrow_mut() = Some(bounds);
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            );
+        for slot in slots {
+            let line = slot.line;
             let is_main = mains.contains(&line);
             let is_break = breaks.contains(&line);
             let severity = diagnostics.iter().find_map(|diag| {
@@ -2275,35 +2785,48 @@ impl RgideApp {
             };
             let color = if is_main {
                 rgb(0x22c55e)
-            } else if is_break {
-                rgb(0xef4444)
-            } else if mark == "!" {
+            } else if is_break || mark == "!" {
                 rgb(0xef4444)
             } else {
                 rgb(0xf59e0b)
             };
+            let menu_line = menu_line.clone();
             column = column.child(
                 div()
                     .id(("gutter-line", line))
                     .absolute()
-                    .top(px(top))
+                    .top(px(slot.top))
                     .left_0()
                     .w_full()
-                    .h(line_height)
+                    .h(px(slot.height))
+                    .child(
+                        div()
+                            .h(px(slot.mark_height))
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(mark),
+                    )
                     .flex()
-                    .items_center()
-                    .justify_center()
+                    .items_start()
                     .cursor_pointer()
+                    .hover(|this| this.bg(cx.theme().accent))
+                    .active(|this| this.opacity(0.7))
                     .text_color(color)
                     .text_xs()
-                    .child(mark)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if is_main {
                             this.run_active(cx);
                         } else {
                             this.toggle_breakpoint_line(line, cx);
                         }
-                    })),
+                    }))
+                    .context_menu(move |menu, _, _| {
+                        menu_line.set(Some(line));
+                        menu.menu("Toggle Breakpoint", Box::new(ToggleBreakpoint))
+                            .menu("Clear All Breakpoints", Box::new(ClearBreakpoints))
+                    }),
             );
         }
         column.into_any_element()
@@ -2322,6 +2845,7 @@ impl RgideApp {
                     .child(
                         Button::new("tab-terminal")
                             .ghost()
+                            .cursor_pointer()
                             .small()
                             .icon(IconName::SquareTerminal)
                             .label("Terminal")
@@ -2337,6 +2861,7 @@ impl RgideApp {
                     .child(
                         Button::new("tab-git")
                             .ghost()
+                            .cursor_pointer()
                             .small()
                             .label("Source Control")
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -2348,6 +2873,7 @@ impl RgideApp {
                     .child(
                         Button::new("tab-debug")
                             .ghost()
+                            .cursor_pointer()
                             .small()
                             .label("Debug")
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -2372,6 +2898,10 @@ impl RgideApp {
                     .flex_1()
                     .px_2()
                     .overflow_y_scroll()
+                    .context_menu(|menu, _, _| {
+                        menu.menu("Copy", Box::new(CopyTerminal))
+                            .menu("Clear", Box::new(ClearTerminal))
+                    })
                     .font_family(cx.theme().mono_font_family.clone())
                     .text_sm()
                     .child(if self.terminal_output.is_empty() {
@@ -2502,6 +3032,7 @@ impl RgideApp {
                             .child(
                                 Button::new(("unstage", ix))
                                     .ghost()
+                                    .cursor_pointer()
                                     .small()
                                     .label("Unstage")
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -2524,6 +3055,7 @@ impl RgideApp {
                             .child(
                                 Button::new(("stage", ix))
                                     .ghost()
+                                    .cursor_pointer()
                                     .small()
                                     .label("Stage")
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -2544,6 +3076,7 @@ impl RgideApp {
                             .child(
                                 Button::new("stage-all")
                                     .ghost()
+                                    .cursor_pointer()
                                     .small()
                                     .label("Stage All")
                                     .on_click(cx.listener(|this, _, _, cx| this.git_stage_all(cx))),
@@ -2609,6 +3142,7 @@ impl RgideApp {
             row = row.child(
                 Button::new(("pick", ix))
                     .ghost()
+                    .cursor_pointer()
                     .small()
                     .label("Custom")
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -2637,6 +3171,7 @@ impl RgideApp {
                     .child(
                         Button::new("settings-compiler")
                             .ghost()
+                            .cursor_pointer()
                             .small()
                             .label("Choose compiler…")
                             .on_click(
@@ -2646,6 +3181,7 @@ impl RgideApp {
                     .child(
                         Button::new("settings-hints")
                             .ghost()
+                            .cursor_pointer()
                             .small()
                             .label(if self.settings.show_inlay_hints {
                                 "Inline hints: on"
@@ -2661,6 +3197,7 @@ impl RgideApp {
                     })
                     .child(
                         Button::new("settings-close")
+                            .cursor_pointer()
                             .small()
                             .label("Close")
                             .on_click(cx.listener(|this, _, _, cx| {

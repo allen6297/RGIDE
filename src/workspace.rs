@@ -79,6 +79,33 @@ impl Workspace {
         ix
     }
 
+    /// Point open tabs at `to` after `from` is renamed. Folder renames move children.
+    pub fn rename_path(&mut self, from: &Path, to: &Path) {
+        for tab in &mut self.tabs {
+            if let Some(next) = rewrite_under(&tab.path, from, to) {
+                tab.path = next;
+            }
+        }
+    }
+
+    /// Close tabs for `path`, or for every open file under a deleted folder.
+    /// Returns the closed indexes, highest first, so editor state can be removed in order.
+    pub fn close_under(&mut self, path: &Path) -> Vec<usize> {
+        let mut closed: Vec<usize> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, tab)| rewrite_under(&tab.path, path, path).is_some())
+            .map(|(ix, _)| ix)
+            .collect();
+        closed.sort_unstable();
+        for ix in closed.iter().rev() {
+            self.close_tab(*ix);
+        }
+        closed.reverse();
+        closed
+    }
+
     pub fn close_tab(&mut self, ix: usize) {
         if ix >= self.tabs.len() {
             return;
@@ -113,6 +140,13 @@ impl Workspace {
 
 fn same_path(a: &Path, b: &Path) -> bool {
     a == b
+}
+
+fn rewrite_under(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
+    if path == from {
+        return Some(to.to_path_buf());
+    }
+    path.strip_prefix(from).ok().map(|rest| to.join(rest))
 }
 
 #[cfg(test)]
@@ -152,6 +186,22 @@ mod tests {
         assert!(!tab.dirty());
         assert_eq!(tab.title(), "main.rg");
         assert_eq!(tab.line_ending, crate::text::LineEnding::Crlf);
+    }
+
+    #[test]
+    fn rename_and_delete_update_open_tabs() {
+        let mut ws = Workspace::default();
+        ws.open_file(PathBuf::from("/proj/src/main.rg"), "main".into());
+        ws.open_file(PathBuf::from("/proj/src/lib.rg"), "lib".into());
+        ws.open_file(PathBuf::from("/proj/readme.md"), "hi".into());
+        ws.rename_path(Path::new("/proj/src"), Path::new("/proj/app"));
+        assert_eq!(ws.tabs[0].path, PathBuf::from("/proj/app/main.rg"));
+        assert_eq!(ws.tabs[1].path, PathBuf::from("/proj/app/lib.rg"));
+        assert_eq!(ws.tabs[2].path, PathBuf::from("/proj/readme.md"));
+        let closed = ws.close_under(Path::new("/proj/app"));
+        assert_eq!(closed, vec![1, 0]);
+        assert_eq!(ws.tabs.len(), 1);
+        assert_eq!(ws.tabs[0].path, PathBuf::from("/proj/readme.md"));
     }
 
     #[test]
