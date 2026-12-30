@@ -84,22 +84,67 @@ pub fn color_for_module(name: &str, settings: &Settings) -> String {
     default_color_for_module(name).to_string()
 }
 
-pub fn default_color_for_module(name: &str) -> &'static str {
+/// Assign colors for the module names in one file.
+///
+/// Saved overrides win. Remaining names keep their hash color when it is free,
+/// otherwise they take the next unused palette entry so neighboring blocks stay
+/// distinct.
+pub fn assigned_colors(names: &[String], settings: &Settings) -> HashMap<String, String> {
+    let mut assigned = HashMap::new();
+    let mut used = std::collections::HashSet::new();
+    for name in names {
+        if let Some(saved) = settings.module_colors.get(name)
+            && parse_hex(saved).is_some()
+        {
+            let hex = normalize_hex(saved);
+            used.insert(hex.clone());
+            assigned.insert(name.clone(), hex);
+        }
+    }
+    for name in names {
+        if assigned.contains_key(name) {
+            continue;
+        }
+        let start = palette_index(name);
+        let mut chosen = DEFAULT_PALETTE[start].to_string();
+        for offset in 0..DEFAULT_PALETTE.len() {
+            let candidate = DEFAULT_PALETTE[(start + offset) % DEFAULT_PALETTE.len()];
+            if !used.contains(candidate) {
+                chosen = candidate.to_string();
+                break;
+            }
+        }
+        used.insert(chosen.clone());
+        assigned.insert(name.clone(), chosen);
+    }
+    assigned
+}
+
+fn palette_index(name: &str) -> usize {
     let mut hash: u32 = 2166136261;
     for b in name.as_bytes() {
         hash ^= u32::from(*b);
         hash = hash.wrapping_mul(16777619);
     }
-    DEFAULT_PALETTE[(hash as usize) % DEFAULT_PALETTE.len()]
+    (hash as usize) % DEFAULT_PALETTE.len()
+}
+
+pub fn default_color_for_module(name: &str) -> &'static str {
+    DEFAULT_PALETTE[palette_index(name)]
 }
 
 /// Map each buffer row to the innermost module color that covers it.
 pub fn row_colors(source: &str, settings: &Settings) -> HashMap<usize, String> {
+    let names = module_names(source);
+    let colors = assigned_colors(&names, settings);
     let mut blocks = find_mod_blocks(source);
     blocks.sort_by_key(|b| b.depth);
     let mut rows = HashMap::new();
     for block in blocks {
-        let color = color_for_module(&block.name, settings);
+        let color = colors
+            .get(&block.name)
+            .cloned()
+            .unwrap_or_else(|| color_for_module(&block.name, settings));
         for row in block.start_row..=block.end_row {
             rows.insert(row, color.clone());
         }
@@ -208,6 +253,17 @@ mod util {
         assert_eq!(rows.get(&0).map(String::as_str), Some("#111111"));
         assert_eq!(rows.get(&1).map(String::as_str), Some("#222222"));
         assert_eq!(rows.get(&3).map(String::as_str), Some("#111111"));
+    }
+
+    #[test]
+    fn distinct_names_in_one_file_get_distinct_default_colors() {
+        let names = vec!["math".into(), "inner".into(), "util".into()];
+        let colors = assigned_colors(&names, &Settings::default());
+        assert_ne!(colors.get("math"), colors.get("inner"));
+        assert_ne!(colors.get("math"), colors.get("util"));
+        assert_ne!(colors.get("inner"), colors.get("util"));
+        let again = assigned_colors(&names, &Settings::default());
+        assert_eq!(colors, again);
     }
 
     #[test]

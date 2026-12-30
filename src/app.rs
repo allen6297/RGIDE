@@ -1699,6 +1699,7 @@ impl RgideApp {
             .active_tab()
             .map(|tab| mod_blocks::module_names(&tab.current_text))
             .unwrap_or_default();
+        let assigned = mod_blocks::assigned_colors(&names, &self.settings);
         let mut list = v_flex().gap_2();
         if names.is_empty() {
             list = list.child(
@@ -1708,7 +1709,10 @@ impl RgideApp {
             );
         }
         for (ix, name) in names.into_iter().enumerate() {
-            let current = mod_blocks::color_for_module(&name, &self.settings);
+            let current = assigned
+                .get(&name)
+                .cloned()
+                .unwrap_or_else(|| mod_blocks::color_for_module(&name, &self.settings));
             let mut row = h_flex().gap_1().items_center().child(
                 div()
                     .w(px(120.))
