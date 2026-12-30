@@ -119,10 +119,11 @@ fn spawn(cmd: CommandBuilder) -> Result<TerminalSession, String> {
         .master
         .take_writer()
         .map_err(|err| format!("failed to write terminal: {err}"))?;
+    let writer = Arc::new(Mutex::new(writer));
 
     let (tx, rx) = mpsc::channel();
     // Start reading before dropping the slave so early ConPTY output is not lost.
-    spawn_reader(reader, tx.clone());
+    spawn_reader(reader, writer.clone(), tx.clone());
     // Drop the slave after spawn so the master can observe EOF, matching
     // portable-pty's examples. Leaving it open can stall ConPTY on Windows.
     drop(pair.slave);
@@ -150,7 +151,7 @@ fn spawn(cmd: CommandBuilder) -> Result<TerminalSession, String> {
     });
 
     Ok(TerminalSession {
-        writer: Arc::new(Mutex::new(writer)),
+        writer,
         master: Arc::new(Mutex::new(pair.master)),
         child,
         killer: Arc::new(Mutex::new(killer)),
@@ -158,23 +159,41 @@ fn spawn(cmd: CommandBuilder) -> Result<TerminalSession, String> {
     })
 }
 
-fn spawn_reader(mut reader: Box<dyn Read + Send>, tx: Sender<TermEvent>) {
+fn spawn_reader(
+    mut reader: Box<dyn Read + Send>,
+    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    tx: Sender<TermEvent>,
+) {
     thread::spawn(move || {
         let mut buf = [0u8; 4096];
+        let mut pending = Vec::new();
         loop {
             match reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    let raw = String::from_utf8_lossy(&buf[..n]);
+                    pending.extend_from_slice(&buf[..n]);
+                    // ConPTY asks for the cursor position with CSI 6 n and
+                    // stalls until the terminal answers.
+                    let mut search_from = 0;
+                    while let Some(rel) = pending[search_from..]
+                        .windows(4)
+                        .position(|window| window == b"\x1b[6n")
+                    {
+                        if let Ok(mut writer) = writer.lock() {
+                            let _ = writer.write_all(b"\x1b[1;1R");
+                            let _ = writer.flush();
+                        }
+                        search_from += rel + 4;
+                    }
+                    let keep_from = pending
+                        .iter()
+                        .rposition(|byte| *byte == 0x1b)
+                        .filter(|ix| pending.len() - ix < 4)
+                        .unwrap_or(pending.len());
+                    let raw = String::from_utf8_lossy(&pending[..keep_from]);
                     let text = strip_ansi(&raw);
-                    // Keep a chunk even when it is only escapes so a later
-                    // fragment is not the only evidence the reader is alive.
-                    let payload = if text.is_empty() {
-                        raw.replace('\r', "")
-                    } else {
-                        text
-                    };
-                    if !payload.is_empty() && tx.send(TermEvent::Output(payload)).is_err() {
+                    pending.drain(..keep_from);
+                    if !text.is_empty() && tx.send(TermEvent::Output(text)).is_err() {
                         break;
                     }
                 }
@@ -266,6 +285,11 @@ mod tests {
     fn incomplete_osc_does_not_swallow_following_text() {
         let raw = "\u{1b}]0;title-without-bel hello-rgide-pty";
         assert!(strip_ansi(raw).contains("hello-rgide-pty"));
+    }
+
+    #[test]
+    fn strips_cursor_position_query() {
+        assert_eq!(strip_ansi("\u{1b}[6nhello-rgide-pty"), "hello-rgide-pty");
     }
 
     #[test]
