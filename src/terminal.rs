@@ -106,6 +106,9 @@ fn spawn(cmd: CommandBuilder) -> Result<TerminalSession, String> {
         .slave
         .spawn_command(cmd)
         .map_err(|err| format!("failed to start program: {err}"))?;
+    // Drop the slave after spawn so the master can observe EOF, matching
+    // portable-pty's examples. Leaving it open can stall ConPTY on Windows.
+    drop(pair.slave);
     let killer = child.clone_killer();
     let reader = pair
         .master
@@ -238,19 +241,12 @@ mod tests {
         }
         .expect("pty should start");
 
-        let mut saw = false;
-        let deadline = std::time::Instant::now() + Duration::from_secs(8);
-        while std::time::Instant::now() < deadline {
-            match session.events.recv_timeout(Duration::from_millis(200)) {
-                Ok(TermEvent::Output(text)) if text.contains("hello-rgide-pty") => {
-                    saw = true;
-                }
-                Ok(TermEvent::Finished { .. }) => break,
-                _ => {}
-            }
-        }
+        let output = collect_output(&session, "hello-rgide-pty", Duration::from_secs(15));
         session.stop();
-        assert!(saw, "expected PTY output to contain hello-rgide-pty");
+        assert!(
+            output.contains("hello-rgide-pty"),
+            "expected PTY output to contain hello-rgide-pty, got {output:?}"
+        );
     }
 
     #[test]
@@ -275,21 +271,33 @@ mod tests {
             session.write_all(&[4]).ok(); // EOF for cat
         }
 
-        let mut saw = false;
-        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        let output = collect_output(&session, "typed-input", Duration::from_secs(15));
+        session.stop();
+        assert!(
+            output.contains("typed-input"),
+            "expected the PTY program to receive typed-input, got {output:?}"
+        );
+    }
+
+    fn collect_output(session: &TerminalSession, needle: &str, timeout: Duration) -> String {
+        let mut output = String::new();
+        let deadline = std::time::Instant::now() + timeout;
+        let mut finished = false;
         while std::time::Instant::now() < deadline {
             match session.events.recv_timeout(Duration::from_millis(200)) {
-                Ok(TermEvent::Output(text)) if text.contains("typed-input") => {
-                    saw = true;
-                    if cfg!(windows) {
-                        break;
+                Ok(TermEvent::Output(text)) => {
+                    output.push_str(&text);
+                    if output.contains(needle) {
+                        return output;
                     }
                 }
-                Ok(TermEvent::Finished { .. }) => break,
-                _ => {}
+                Ok(TermEvent::Finished { .. }) => {
+                    finished = true;
+                }
+                Err(_) if finished => break,
+                Err(_) => {}
             }
         }
-        session.stop();
-        assert!(saw, "expected the PTY program to receive typed-input");
+        output
     }
 }
