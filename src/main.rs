@@ -16,7 +16,13 @@ fn main() {
             rgide::ext::language::register_languages(
                 &rgide::ext::ExtensionCatalog::reload().languages(),
             );
-            Theme::change(ThemeMode::Dark, None, cx);
+            let settings = rgide::settings::Settings::load();
+            let mode = if settings.theme == "light" {
+                ThemeMode::Light
+            } else {
+                ThemeMode::Dark
+            };
+            Theme::change(mode, None, cx);
             cx.activate(true);
 
             // `KeyBinding::new` does not resolve the `secondary-` alias, so bind
@@ -63,7 +69,18 @@ fn main() {
                 KeyBinding::new("cmd-shift-\\", app::SplitDown, None),
                 KeyBinding::new("ctrl-shift-backslash", app::SplitDown, None),
                 KeyBinding::new("cmd-shift-backslash", app::SplitDown, None),
+                KeyBinding::new("ctrl-,", app::OpenSettings, None),
+                KeyBinding::new("cmd-,", app::OpenSettings, None),
+                KeyBinding::new("ctrl-shift-t", app::ShowTests, None),
+                KeyBinding::new("cmd-shift-t", app::ShowTests, None),
+                KeyBinding::new("ctrl-shift-y", app::OpenRepl, None),
+                KeyBinding::new("cmd-shift-y", app::OpenRepl, None),
+                KeyBinding::new("ctrl-shift-d", app::OpenDiff, None),
+                KeyBinding::new("cmd-shift-d", app::OpenDiff, None),
+                KeyBinding::new("ctrl-alt-b", app::ToggleBlame, None),
+                KeyBinding::new("cmd-alt-b", app::ToggleBlame, None),
             ]);
+            rgide::app::bind_keybinding_overrides(cx, &settings.keybindings);
 
             cx.on_action(|_: &app::Quit, cx| cx.quit());
 
