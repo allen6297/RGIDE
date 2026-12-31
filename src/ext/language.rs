@@ -58,26 +58,42 @@ pub fn language_for_path(path: &Path, languages: &[Language]) -> Option<String> 
     })
 }
 
-/// Register languages with the editor highlighter. FFI languages stay plain until that engine exists.
+/// Register languages with the editor highlighter.
+///
+/// `engine = "ffi"` uses a built-in native grammar when the language id or one
+/// of its extensions is C, C++, Rust, Lua, Markdown, or HTML. Any other FFI
+/// language gets a native C-like lexer (comments, strings, numbers, keywords)
+/// compiled into the editor. Nothing is fetched from the network.
 pub fn register_languages(languages: &[Language]) {
     let registry = gpui_component::highlighter::LanguageRegistry::singleton();
     for language in languages {
-        let config = match language.engine {
-            HighlightEngine::Rules => gpui_component::highlighter::LanguageConfig::new(
-                language.id.clone(),
-                rules_language(),
-                vec![],
-                &highlights_query(language),
-                "",
-                "",
-            ),
-            HighlightEngine::Ffi => {
-                gpui_component::highlighter::LanguageConfig::plain(language.id.clone())
-            }
-        };
+        if language.engine == HighlightEngine::Ffi
+            && crate::languages::ffi_language(&language.id, &language.extensions).is_some()
+        {
+            continue;
+        }
+        let config = gpui_component::highlighter::LanguageConfig::new(
+            language.id.clone(),
+            rules_language(),
+            vec![],
+            &highlights_query(language),
+            "",
+            "",
+        );
         registry.register(&language.id, &config);
     }
     let _ = grammar::LANGUAGE_NAME;
+}
+
+/// Editor language name for an extension language, preferring a native FFI grammar.
+pub fn editor_language_name(language: &Language) -> String {
+    if language.engine == HighlightEngine::Ffi
+        && let Some(native) = crate::languages::ffi_language(&language.id, &language.extensions)
+    {
+        native.to_string()
+    } else {
+        language.id.clone()
+    }
 }
 
 #[cfg(test)]

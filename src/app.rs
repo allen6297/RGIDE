@@ -10,16 +10,18 @@ use crate::explorer::FolderExpansion;
 use crate::ext::ExtensionCatalog;
 use crate::file_tree::{self, FsNode};
 use crate::git::{self, FileStatus, GutterMark, RepoState};
-use crate::grammar::LANGUAGE_NAME;
 use crate::gutter::{self, RowSlot};
 use crate::hints;
+use crate::languages;
 use crate::launch::Launch;
 use crate::lsp::client::{LspClient, diagnostic_char_range};
 use crate::mod_blocks::{self, DEFAULT_PALETTE};
 use crate::modgraph::{self, GRAPH_NODE_HEIGHT, GRAPH_NODE_WIDTH, ModuleGraph};
 use crate::outline::{self, OutlineKind};
 use crate::panels::{self, ActivityView};
+use crate::panes::{Axis, Layout, Node};
 use crate::pos::lsp_to_char_position;
+use crate::preview;
 use crate::run::run_cwd;
 use crate::runconfig::{self, Backend, RunConfigs};
 use crate::settings::{self, Settings};
@@ -82,7 +84,11 @@ actions!(
         SetBreakpointCondition,
         UseInterpreter,
         UseLlvm,
-        UseWasm
+        UseWasm,
+        SplitRight,
+        SplitDown,
+        TogglePreview,
+        PreviewToSide
     ]
 );
 
@@ -96,6 +102,37 @@ pub struct RunExtensionCommand {
 enum BottomTab {
     Terminal,
     Debug,
+}
+
+#[derive(Clone)]
+struct TabDrag {
+    pane: u64,
+    path: PathBuf,
+    title: String,
+}
+
+struct TabDragPreview {
+    title: String,
+}
+
+impl Render for TabDragPreview {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .bg(cx.theme().tab_active)
+            .text_sm()
+            .child(self.title.clone())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SplitResize;
+
+impl Render for SplitResize {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -201,8 +238,10 @@ pub struct RgideApp {
     poll_armed: bool,
     folder_expansion: FolderExpansion,
     breakpoints: BreakpointStore,
-    gutter_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    pane_gutters: RefCell<HashMap<u64, Rc<RefCell<Option<Bounds<Pixels>>>>>>,
     gutter_menu_line: Rc<std::cell::Cell<Option<usize>>>,
+    layout: Layout,
+    split_drag: Option<(u64, Axis, f32, f32)>,
     git_refreshing: bool,
     git_refresh_again: bool,
     run_starting: bool,
@@ -294,8 +333,10 @@ impl RgideApp {
             poll_armed: false,
             folder_expansion: FolderExpansion::default(),
             breakpoints: BreakpointStore::load(),
-            gutter_bounds: Rc::new(RefCell::new(None)),
+            pane_gutters: RefCell::new(HashMap::new()),
             gutter_menu_line: Rc::new(std::cell::Cell::new(None)),
+            layout: Layout::default(),
+            split_drag: None,
             git_refreshing: false,
             git_refresh_again: false,
             run_starting: false,
@@ -543,7 +584,7 @@ impl RgideApp {
         });
     }
 
-    fn open_folder_path(&mut self, folder: PathBuf, _window: &mut Window, cx: &mut Context<Self>) {
+    fn open_folder_path(&mut self, folder: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let folder = absolutize(folder);
         self.workspace.open_folder(folder.clone());
         self.folder_expansion.clear();
@@ -551,6 +592,7 @@ impl RgideApp {
         self.start_lsp(cx);
         self.refresh_git(cx);
         self.reload_project_views();
+        self.restore_layout(window, cx);
         cx.notify();
     }
 
@@ -642,6 +684,10 @@ impl RgideApp {
         self.workspace.active = Some(ix);
         self.graph_active = false;
         self.settings_active = false;
+        if let Some(tab) = self.workspace.tabs.get(ix) {
+            self.layout.open_in_focused(tab.path.clone());
+        }
+        self.save_layout();
         if let Some(lsp) = &self.lsp
             && let Some(tab) = self.workspace.tabs.get(ix)
         {
@@ -658,8 +704,8 @@ impl RgideApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<EditorState> {
-        let language = if file_tree::is_rosegold_file(&path) {
-            LANGUAGE_NAME.to_string()
+        let language = if let Some(name) = languages::language_for_path(&path) {
+            name.to_string()
         } else if let Some(id) = self.extensions.language_for_path(&path) {
             id
         } else {
@@ -1623,19 +1669,52 @@ impl RgideApp {
     }
 
     fn close_other_tabs(&mut self, keep: usize, cx: &mut Context<Self>) {
-        let mut ix = self.workspace.tabs.len();
-        while ix > 0 {
-            ix -= 1;
-            if ix != keep {
-                self.close_tab(ix, cx);
-            }
+        let Some(keep_path) = self.workspace.tabs.get(keep).map(|tab| tab.path.clone()) else {
+            return;
+        };
+        let pane = self.layout.focused;
+        let others: Vec<PathBuf> = self
+            .layout
+            .pane(pane)
+            .map(|slot| {
+                slot.tabs
+                    .iter()
+                    .filter(|path| *path != &keep_path)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        for path in others {
+            self.close_tab_in_pane(pane, &path, cx);
         }
     }
 
     fn close_all_tabs(&mut self, cx: &mut Context<Self>) {
-        while !self.workspace.tabs.is_empty() {
-            self.close_tab(self.workspace.tabs.len() - 1, cx);
+        let pane = self.layout.focused;
+        let paths = self
+            .layout
+            .pane(pane)
+            .map(|slot| slot.tabs.clone())
+            .unwrap_or_default();
+        for path in paths {
+            self.close_tab_in_pane(pane, &path, cx);
         }
+    }
+
+    fn resize_split_to(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some((split, axis, start, start_ratio)) = self.split_drag else {
+            return;
+        };
+        let delta = match axis {
+            Axis::Right => position.x.as_f32() - start,
+            Axis::Down => position.y.as_f32() - start,
+        };
+        // The center pane is roughly the window minus the sidebar. A 400px span
+        // keeps the drag stable without measuring every split on each move.
+        let ratio = start_ratio + delta / 800.0;
+        self.layout.set_ratio(split, ratio);
+        self.save_layout();
+        cx.notify();
     }
 
     fn open_explorer_item(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
@@ -1807,21 +1886,143 @@ impl RgideApp {
         cx.notify();
     }
 
-    fn close_tab(&mut self, ix: usize, cx: &mut Context<Self>) {
-        if ix >= self.workspace.tabs.len() {
+    fn close_tab_in_pane(&mut self, pane: u64, path: &Path, cx: &mut Context<Self>) {
+        self.layout.close_tab(pane, path);
+        if !self.layout.contains_path(path)
+            && let Some(ix) = self.workspace.tabs.iter().position(|tab| tab.path == path)
+        {
+            if let Some(lsp) = &self.lsp {
+                lsp.close_document(path);
+            }
+            self.workspace.close_tab(ix);
+            if ix < self.editors.len() {
+                self.editors.remove(ix);
+            }
+            if ix < self.chrome.len() {
+                self.chrome.remove(ix);
+            }
+        }
+        self.sync_active_from_layout();
+        self.save_layout();
+        cx.notify();
+    }
+
+    fn tab_index(&self, path: &Path) -> Option<usize> {
+        self.workspace.tabs.iter().position(|tab| tab.path == path)
+    }
+
+    fn sync_active_from_layout(&mut self) {
+        let path = self.layout.focused_pane().active.clone();
+        self.workspace.active = path.and_then(|path| self.tab_index(&path));
+    }
+
+    fn save_layout(&self) {
+        if let Some(root) = &self.workspace.root {
+            let _ = self.layout.save(root);
+        }
+    }
+
+    fn restore_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.workspace.root.clone() else {
+            return;
+        };
+        let mut layout = Layout::load(&root);
+        layout.retain_existing(|path| path.is_file());
+        let paths: Vec<PathBuf> = layout
+            .panes()
+            .iter()
+            .flat_map(|pane| pane.tabs.iter().cloned())
+            .collect();
+        self.layout = layout;
+        for path in paths {
+            self.open_document(path, window, cx);
+        }
+        self.sync_active_from_layout();
+    }
+
+    /// Open a file buffer without adding it to the focused pane.
+    fn open_document(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let path = absolutize(path);
+        if self.tab_index(&path).is_some() {
             return;
         }
-        if let Some(lsp) = &self.lsp {
-            lsp.close_document(&self.workspace.tabs[ix].path);
+        let Ok((text, line_ending)) = read_normalized(&path) else {
+            return;
+        };
+        let ix = self
+            .workspace
+            .open_file_with_ending(path.clone(), text.clone(), line_ending);
+        if ix >= self.editors.len() {
+            let editor = self.make_editor(path.clone(), text, window, cx);
+            let value = editor.read(cx).value().to_string();
+            if let Some(tab) = self.workspace.tabs.get_mut(ix) {
+                tab.saved_text = value.clone();
+                tab.current_text = value;
+            }
+            self.editors.push(editor);
         }
-        self.workspace.close_tab(ix);
-        if ix < self.editors.len() {
-            self.editors.remove(ix);
-        }
-        if ix < self.chrome.len() {
-            self.chrome.remove(ix);
-        }
+        self.refresh_chrome(ix, cx);
+    }
+
+    fn split_editor(&mut self, axis: Axis, cx: &mut Context<Self>) {
+        self.layout.split_focused(axis);
+        self.sync_active_from_layout();
+        self.save_layout();
+        self.status = match axis {
+            Axis::Right => "Split right".into(),
+            Axis::Down => "Split down".into(),
+        };
         cx.notify();
+    }
+
+    fn toggle_preview(&mut self, cx: &mut Context<Self>) {
+        let previewable = self
+            .layout
+            .focused_pane()
+            .active
+            .as_deref()
+            .is_some_and(languages::is_preview_file);
+        if !previewable {
+            self.status = "Preview is available for Markdown and HTML files".into();
+            cx.notify();
+            return;
+        }
+        let pane = self.layout.focused_pane_mut();
+        pane.preview = !pane.preview;
+        self.save_layout();
+        cx.notify();
+    }
+
+    fn preview_to_side(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.layout.focused_pane().active.clone() else {
+            return;
+        };
+        if !languages::is_preview_file(&path) {
+            self.status = "Preview is available for Markdown and HTML files".into();
+            cx.notify();
+            return;
+        }
+        let source = self.layout.focused;
+        if let Some(pane) = self.layout.pane_mut(source) {
+            pane.preview = false;
+        }
+        let preview = self.layout.split_focused(Axis::Right);
+        if let Some(pane) = self.layout.pane_mut(preview) {
+            pane.preview = true;
+            pane.active = Some(path);
+        }
+        self.layout.focus(source);
+        self.sync_active_from_layout();
+        self.save_layout();
+        cx.notify();
+    }
+
+    fn pane_gutter(&self, pane: u64) -> Rc<RefCell<Option<Bounds<Pixels>>>> {
+        self.pane_gutters
+            .borrow_mut()
+            .entry(pane)
+            .or_insert_with(|| Rc::new(RefCell::new(None)))
+            .clone()
     }
 
     fn jump_to(
@@ -2232,6 +2433,7 @@ fn editor_menu(
 fn tab_menu(
     mut menu: PopupMenu,
     view: Entity<RgideApp>,
+    pane: u64,
     ix: usize,
     path: PathBuf,
     extension_items: Vec<(String, String)>,
@@ -2244,22 +2446,56 @@ fn tab_menu(
             });
         }));
     }
-    menu.item(PopupMenuItem::new("Close").on_click({
+    menu.item(PopupMenuItem::new("Split Right").on_click({
         let view = view.clone();
         move |_, _, cx| {
-            view.update(cx, |this, cx| this.close_tab(ix, cx));
+            view.update(cx, |this, cx| this.split_editor(Axis::Right, cx));
+        }
+    }))
+    .item(PopupMenuItem::new("Split Down").on_click({
+        let view = view.clone();
+        move |_, _, cx| {
+            view.update(cx, |this, cx| this.split_editor(Axis::Down, cx));
+        }
+    }))
+    .item(PopupMenuItem::new("Preview").on_click({
+        let view = view.clone();
+        move |_, _, cx| {
+            view.update(cx, |this, cx| this.toggle_preview(cx));
+        }
+    }))
+    .item(PopupMenuItem::new("Open Preview to the Side").on_click({
+        let view = view.clone();
+        move |_, _, cx| {
+            view.update(cx, |this, cx| this.preview_to_side(cx));
+        }
+    }))
+    .item(PopupMenuItem::new("Close").on_click({
+        let view = view.clone();
+        let path = path.clone();
+        move |_, _, cx| {
+            view.update(cx, |this, cx| {
+                this.layout.focus(pane);
+                this.close_tab_in_pane(pane, &path, cx);
+            });
         }
     }))
     .item(PopupMenuItem::new("Close Others").on_click({
         let view = view.clone();
         move |_, _, cx| {
-            view.update(cx, |this, cx| this.close_other_tabs(ix, cx));
+            view.update(cx, |this, cx| {
+                this.layout.focus(pane);
+                this.close_other_tabs(ix, cx);
+            });
         }
     }))
     .item(PopupMenuItem::new("Close All").on_click({
         let view = view.clone();
         move |_, _, cx| {
-            view.update(cx, |this, cx| this.close_all_tabs(cx));
+            view.update(cx, |this, cx| {
+                this.layout.focus(pane);
+                this.close_all_tabs(cx);
+            });
         }
     }))
     .item(PopupMenuItem::new("Copy Path").on_click(move |_, _, cx| {
@@ -2549,7 +2785,15 @@ fn status_color(status: FileStatus) -> Hsla {
 impl Render for RgideApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.poll_background(window, cx);
-        if self.gutter_bounds.borrow().is_none() && self.active_editor().is_some() {
+        let gutters = self.pane_gutters.borrow();
+        let gutter_pending = self.layout.panes().iter().any(|pane| {
+            gutters
+                .get(&pane.id)
+                .map(|slot| slot.borrow().is_none())
+                .unwrap_or(true)
+        });
+        drop(gutters);
+        if gutter_pending && !self.layout.focused_pane().tabs.is_empty() {
             let view = cx.entity();
             window.on_next_frame(move |_, cx| {
                 view.update(cx, |_, cx| cx.notify());
@@ -2649,10 +2893,23 @@ impl Render for RgideApp {
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
                 this.open_settings_tab(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &SplitRight, _, cx| {
+                this.split_editor(Axis::Right, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SplitDown, _, cx| {
+                this.split_editor(Axis::Down, cx);
+            }))
+            .on_action(cx.listener(|this, _: &TogglePreview, _, cx| this.toggle_preview(cx)))
+            .on_action(cx.listener(|this, _: &PreviewToSide, _, cx| this.preview_to_side(cx)))
             .on_action(|_: &Quit, _, cx| cx.quit())
             .on_drag_move(
                 cx.listener(|this, event: &DragMoveEvent<ExplorerResize>, _, cx| {
                     this.resize_explorer_to(event.event.position.x.as_f32(), cx);
+                }),
+            )
+            .on_drag_move(
+                cx.listener(|this, event: &DragMoveEvent<SplitResize>, _, cx| {
+                    this.resize_split_to(event.event.position, cx);
                 }),
             )
             .on_drag_move(
@@ -3139,6 +3396,19 @@ impl RgideApp {
                         menu.menu_with_icon("New File", IconName::Plus, Box::new(NewFile))
                             .menu_with_icon("Save All", IconName::Check, Box::new(SaveAll))
                             .separator()
+                            .menu_with_icon(
+                                "Split Right",
+                                IconName::PanelRight,
+                                Box::new(SplitRight),
+                            )
+                            .menu_with_icon(
+                                "Split Down",
+                                IconName::PanelBottom,
+                                Box::new(SplitDown),
+                            )
+                            .menu("Preview", Box::new(TogglePreview))
+                            .menu("Open Preview to the Side", Box::new(PreviewToSide))
+                            .separator()
                             .menu_with_icon("Settings", IconName::Settings, Box::new(OpenSettings))
                     }),
             )
@@ -3170,6 +3440,24 @@ impl RgideApp {
                     .icon(IconName::Check)
                     .tooltip("Save")
                     .on_click(cx.listener(|this, _, _, cx| this.save_active(cx))),
+            )
+            .child(
+                Button::new("split-right")
+                    .ghost()
+                    .cursor_pointer()
+                    .small()
+                    .label("Split Right")
+                    .tooltip("Split the editor right")
+                    .on_click(cx.listener(|this, _, _, cx| this.split_editor(Axis::Right, cx))),
+            )
+            .child(
+                Button::new("split-down")
+                    .ghost()
+                    .cursor_pointer()
+                    .small()
+                    .label("Split Down")
+                    .tooltip("Split the editor down")
+                    .on_click(cx.listener(|this, _, _, cx| this.split_editor(Axis::Down, cx))),
             )
             .child(
                 Button::new("format")
@@ -3544,28 +3832,199 @@ impl RgideApp {
     }
 
     fn render_center(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        v_flex()
-            .size_full()
-            .child(self.render_tabs(cx))
-            .child(self.render_editor(cx))
+        if self.settings_active || self.graph_active {
+            return v_flex()
+                .size_full()
+                .child(self.render_pane_tabs(self.layout.focused, cx))
+                .child(self.render_editor(cx))
+                .into_any_element();
+        }
+        self.render_layout(&self.layout.root, cx)
     }
 
-    fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_layout(&self, node: &Node, cx: &mut Context<Self>) -> AnyElement {
+        match node {
+            Node::Pane(pane) => self.render_pane(pane.id, cx),
+            Node::Split {
+                id,
+                axis,
+                ratio,
+                first,
+                second,
+            } => {
+                let split = *id;
+                let axis = *axis;
+                let ratio = *ratio;
+                let first = self.render_layout(first, cx);
+                let second = self.render_layout(second, cx);
+                let divider = div()
+                    .id(("split-divider", split))
+                    .flex_none()
+                    .bg(cx.theme().border)
+                    .hover(|this| this.bg(cx.theme().primary))
+                    .when(axis == Axis::Right, |this| {
+                        this.w(px(5.)).h_full().cursor_col_resize()
+                    })
+                    .when(axis == Axis::Down, |this| {
+                        this.h(px(5.)).w_full().cursor_row_resize()
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, _, _| {
+                            let start = match axis {
+                                Axis::Right => event.position.x.as_f32(),
+                                Axis::Down => event.position.y.as_f32(),
+                            };
+                            this.split_drag = Some((split, axis, start, ratio));
+                        }),
+                    )
+                    .on_drag(SplitResize, |_, _, _, cx| cx.new(|_| SplitResize));
+                if axis == Axis::Right {
+                    h_flex()
+                        .size_full()
+                        .child(div().h_full().w(relative(ratio)).child(first))
+                        .child(divider)
+                        .child(div().h_full().flex_1().child(second))
+                        .into_any_element()
+                } else {
+                    v_flex()
+                        .size_full()
+                        .child(div().w_full().h(relative(ratio)).child(first))
+                        .child(divider)
+                        .child(div().w_full().flex_1().child(second))
+                        .into_any_element()
+                }
+            }
+        }
+    }
+
+    fn render_pane(&self, pane_id: u64, cx: &mut Context<Self>) -> AnyElement {
+        let focused = self.layout.focused == pane_id;
+        v_flex()
+            .size_full()
+            .border_1()
+            .border_color(if focused {
+                cx.theme().primary
+            } else {
+                cx.theme().border
+            })
+            .child(self.render_pane_tabs(pane_id, cx))
+            .child(self.render_preview_bar(pane_id, cx))
+            .child(self.render_pane_body(pane_id, cx))
+            .into_any_element()
+    }
+
+    fn render_preview_bar(&self, pane_id: u64, cx: &mut Context<Self>) -> AnyElement {
+        let pane_active = self
+            .layout
+            .pane(pane_id)
+            .and_then(|pane| pane.active.clone());
+        if !pane_active
+            .as_deref()
+            .is_some_and(languages::is_preview_file)
+        {
+            return div().into_any_element();
+        }
+        let preview_on = self
+            .layout
+            .pane(pane_id)
+            .map(|pane| pane.preview)
+            .unwrap_or(false);
         let mut row = h_flex()
+            .w_full()
+            .px_2()
+            .py_1()
+            .gap_1()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(
+                Button::new(("preview-toggle", pane_id))
+                    .ghost()
+                    .cursor_pointer()
+                    .small()
+                    .label(if preview_on { "Source" } else { "Preview" })
+                    .tooltip("Toggle preview")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.layout.focus(pane_id);
+                        this.toggle_preview(cx);
+                    })),
+            )
+            .child(
+                Button::new(("preview-side", pane_id))
+                    .ghost()
+                    .cursor_pointer()
+                    .small()
+                    .label("Preview to Side")
+                    .tooltip("Open preview to the side")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.layout.focus(pane_id);
+                        this.preview_to_side(cx);
+                    })),
+            );
+        if pane_active.as_deref().is_some_and(languages::is_html_file) {
+            row = row.child(
+                Button::new(("open-browser", pane_id))
+                    .ghost()
+                    .cursor_pointer()
+                    .small()
+                    .label("Open in browser")
+                    .on_click(cx.listener({
+                        let path = pane_active.clone();
+                        move |this, _, _, cx| {
+                            if let Some(path) = &path {
+                                match preview::open_in_browser(path) {
+                                    Ok(()) => this.status = "Opened in browser".into(),
+                                    Err(err) => this.status = err,
+                                }
+                                cx.notify();
+                            }
+                        }
+                    })),
+            );
+        }
+        row.into_any_element()
+    }
+
+    fn render_pane_tabs(&self, pane_id: u64, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut row = h_flex()
+            .id(("pane-tabs", pane_id))
             .w_full()
             .h(px(32.))
             .bg(cx.theme().tab_bar)
             .border_b_1()
             .border_color(cx.theme().border)
-            .overflow_x_hidden();
+            .overflow_x_hidden()
+            .on_drop(cx.listener(move |this, drag: &TabDrag, _, cx| {
+                this.layout.move_tab(drag.pane, &drag.path, pane_id);
+                this.sync_active_from_layout();
+                this.save_layout();
+                cx.notify();
+            }));
         let titles = self.workspace.tab_titles();
-        for (ix, tab) in self.workspace.tabs.iter().enumerate() {
-            let active =
-                !self.graph_active && !self.settings_active && self.workspace.active == Some(ix);
+        let pane_tabs = self
+            .layout
+            .pane(pane_id)
+            .map(|pane| pane.tabs.clone())
+            .unwrap_or_default();
+        let pane_active = self
+            .layout
+            .pane(pane_id)
+            .and_then(|pane| pane.active.clone());
+        for path in pane_tabs {
+            let Some(ix) = self.tab_index(&path) else {
+                continue;
+            };
+            let tab = &self.workspace.tabs[ix];
+            let active = !self.graph_active
+                && !self.settings_active
+                && self.layout.focused == pane_id
+                && pane_active.as_ref() == Some(&path);
             let title = titles.get(ix).cloned().unwrap_or_else(|| tab.title());
+            let drag_title = title.clone();
+            let drag_path = path.clone();
             row = row.child(
                 h_flex()
-                    .id(("tab", ix))
+                    .id(("tab", pane_id.wrapping_mul(10_000).wrapping_add(ix as u64)))
                     .px_2()
                     .h_full()
                     .gap_1()
@@ -3578,33 +4037,55 @@ impl RgideApp {
                     .active(|this| this.opacity(0.8))
                     .child(div().text_sm().child(title))
                     .child(
-                        Button::new(("close", ix))
-                            .ghost()
-                            .cursor_pointer()
-                            .small()
-                            .compact()
-                            .icon(IconName::Close)
-                            .tooltip("Close tab")
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                        Button::new((
+                            "close",
+                            pane_id.wrapping_mul(10_000).wrapping_add(ix as u64),
+                        ))
+                        .ghost()
+                        .cursor_pointer()
+                        .small()
+                        .compact()
+                        .icon(IconName::Close)
+                        .tooltip("Close tab")
+                        .on_click(cx.listener({
+                            let path = path.clone();
+                            move |this, _, _, cx| {
                                 cx.stop_propagation();
-                                this.close_tab(ix, cx);
-                            })),
+                                this.close_tab_in_pane(pane_id, &path, cx);
+                            }
+                        })),
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.workspace.active = Some(ix);
-                        this.graph_active = false;
-                        this.settings_active = false;
-                        cx.notify();
+                    .on_click(cx.listener({
+                        let path = path.clone();
+                        move |this, _, _, cx| {
+                            this.layout.activate(pane_id, &path);
+                            this.sync_active_from_layout();
+                            this.graph_active = false;
+                            this.settings_active = false;
+                            cx.notify();
+                        }
                     }))
+                    .on_drag(
+                        TabDrag {
+                            pane: pane_id,
+                            path: drag_path,
+                            title: drag_title,
+                        },
+                        |drag, _, _, cx| {
+                            cx.new(|_| TabDragPreview {
+                                title: drag.title.clone(),
+                            })
+                        },
+                    )
                     .context_menu({
                         let view = cx.entity();
-                        let path = tab.path.clone();
+                        let path = path.clone();
                         move |menu, _, cx| {
                             let items = view
                                 .read(cx)
                                 .extensions
                                 .menu_items(rgide_ext_api::MenuTarget::Tab);
-                            tab_menu(menu, view.clone(), ix, path.clone(), items)
+                            tab_menu(menu, view.clone(), pane_id, ix, path.clone(), items)
                         }
                     }),
             );
@@ -3682,6 +4163,60 @@ impl RgideApp {
             );
         }
         row
+    }
+
+    fn render_pane_body(&self, pane_id: u64, cx: &mut Context<Self>) -> AnyElement {
+        let Some(pane) = self.layout.pane(pane_id) else {
+            return div().into_any_element();
+        };
+        let Some(path) = pane.active.clone() else {
+            return div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(cx.theme().muted_foreground)
+                .child("Open a folder or a .rg file")
+                .into_any_element();
+        };
+        if pane.preview && languages::is_preview_file(&path) {
+            return self.render_preview(pane_id, &path, cx);
+        }
+        self.render_file_editor(pane_id, &path, cx)
+    }
+
+    fn render_preview(&self, pane_id: u64, path: &Path, cx: &mut Context<Self>) -> AnyElement {
+        let text = self
+            .tab_index(path)
+            .and_then(|ix| self.workspace.tabs.get(ix))
+            .map(|tab| tab.current_text.clone())
+            .unwrap_or_default();
+        let document = path.to_path_buf();
+        let view = if languages::is_html_file(path) {
+            gpui_component::text::TextView::html(("html-preview", pane_id), text)
+        } else {
+            gpui_component::text::TextView::markdown(("md-preview", pane_id), text).image_source(
+                move |uri| {
+                    let resolved = preview::resolve_relative(&document, uri.as_ref());
+                    gpui::ImageSource::from(resolved)
+                },
+            )
+        };
+        div()
+            .id(("preview", pane_id))
+            .size_full()
+            .overflow_y_scroll()
+            .p_3()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    this.layout.focus(pane_id);
+                    this.sync_active_from_layout();
+                    cx.notify();
+                }),
+            )
+            .child(view)
+            .into_any_element()
     }
 
     fn render_module_graph(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3763,58 +4298,105 @@ impl RgideApp {
         if self.graph_active {
             return self.render_module_graph(cx).into_any_element();
         }
-        if let Some(editor) = self.active_editor() {
-            let menu_editor = editor.clone();
-            let menu_line = self.gutter_menu_line.clone();
-            let rosegold = self
-                .workspace
-                .active_tab()
-                .map(|tab| file_tree::is_rosegold_file(&tab.path))
-                .unwrap_or(false);
-            let extension_items = self
-                .extensions
-                .menu_items(rgide_ext_api::MenuTarget::Editor);
-            h_flex()
-                .size_full()
-                .child(self.render_gutter(cx))
-                .child(
-                    div().flex_1().h_full().child(
-                        Editor::new(&editor)
-                            .bordered(false)
-                            .p_0()
-                            .h_full()
-                            .font_family(cx.theme().mono_font_family.clone())
-                            .text_size(cx.theme().mono_font_size)
-                            .context_menu(move |menu, _, cx| {
-                                editor_menu(
-                                    menu,
-                                    &menu_editor,
-                                    &menu_line,
-                                    rosegold,
-                                    &extension_items,
-                                    cx,
-                                )
-                            }),
-                    ),
-                )
-                .into_any_element()
-        } else {
-            div()
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_color(cx.theme().muted_foreground)
-                .child("Open a folder or a .rg file")
-                .into_any_element()
-        }
+        div().into_any_element()
     }
 
-    fn render_gutter(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(editor) = self.active_editor() else {
+    fn render_file_editor(&self, pane_id: u64, path: &Path, cx: &mut Context<Self>) -> AnyElement {
+        let Some(ix) = self.tab_index(path) else {
             return div().into_any_element();
         };
-        let Some(tab) = self.workspace.active_tab() else {
+        let Some(editor) = self.editors.get(ix).cloned() else {
+            return div().into_any_element();
+        };
+        let menu_editor = editor.clone();
+        let menu_line = self.gutter_menu_line.clone();
+        let rosegold = file_tree::is_rosegold_file(path);
+        let extension_items = self
+            .extensions
+            .menu_items(rgide_ext_api::MenuTarget::Editor);
+        div()
+            .relative()
+            .size_full()
+            .child(
+                h_flex()
+                    .size_full()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.layout.focus(pane_id);
+                            this.sync_active_from_layout();
+                            cx.notify();
+                        }),
+                    )
+                    .child(self.render_gutter(pane_id, path, cx))
+                    .child(
+                        div().flex_1().h_full().child(
+                            Editor::new(&editor)
+                                .bordered(false)
+                                .p_0()
+                                .h_full()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_size(cx.theme().mono_font_size)
+                                .context_menu(move |menu, _, cx| {
+                                    editor_menu(
+                                        menu,
+                                        &menu_editor,
+                                        &menu_line,
+                                        rosegold,
+                                        &extension_items,
+                                        cx,
+                                    )
+                                }),
+                        ),
+                    ),
+            )
+            .child(self.drop_edge(pane_id, "drop-left", Axis::Right, true, cx))
+            .child(self.drop_edge(pane_id, "drop-right", Axis::Right, false, cx))
+            .child(self.drop_edge(pane_id, "drop-top", Axis::Down, true, cx))
+            .child(self.drop_edge(pane_id, "drop-bottom", Axis::Down, false, cx))
+            .into_any_element()
+    }
+
+    fn drop_edge(
+        &self,
+        pane_id: u64,
+        id: &'static str,
+        axis: Axis,
+        before: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .id((id, pane_id))
+            .absolute()
+            .when(id == "drop-left", |this| {
+                this.left_0().top_0().bottom_0().w(px(18.))
+            })
+            .when(id == "drop-right", |this| {
+                this.right_0().top_0().bottom_0().w(px(18.))
+            })
+            .when(id == "drop-top", |this| {
+                this.top_0().left_0().right_0().h(px(18.))
+            })
+            .when(id == "drop-bottom", |this| {
+                this.bottom_0().left_0().right_0().h(px(18.))
+            })
+            .on_drop(cx.listener(move |this, drag: &TabDrag, _, cx| {
+                this.layout
+                    .drop_on_edge(drag.pane, &drag.path, pane_id, axis, before);
+                this.sync_active_from_layout();
+                this.save_layout();
+                cx.notify();
+            }))
+    }
+
+    fn render_gutter(&self, pane_id: u64, path: &Path, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(ix) = self.tab_index(path) else {
+            return div().into_any_element();
+        };
+        let Some(editor) = self.editors.get(ix).cloned() else {
+            return div().into_any_element();
+        };
+        let Some(tab) = self.workspace.tabs.get(ix) else {
             return div().into_any_element();
         };
         let state = editor.read(cx);
@@ -3828,15 +4410,15 @@ impl RgideApp {
             .as_ref()
             .map(|lsp| lsp.diagnostics_for(&path_to_uri(&path)))
             .unwrap_or_default();
-        let gutter_top = self
-            .gutter_bounds
+        let gutter_slot = self.pane_gutter(pane_id);
+        let gutter_top = gutter_slot
             .borrow()
             .map(|bounds| f32::from(bounds.origin.y));
         let slots = gutter_slots(state, gutter_top, f32::from(line_height));
-        let bounds_slot = self.gutter_bounds.clone();
+        let bounds_slot = gutter_slot;
         let menu_line = self.gutter_menu_line.clone();
         let mut column = div()
-            .id("debug-gutter")
+            .id(("debug-gutter", pane_id))
             .w(px(28.))
             .h_full()
             .overflow_hidden()
@@ -3888,7 +4470,10 @@ impl RgideApp {
             let menu_line = menu_line.clone();
             column = column.child(
                 div()
-                    .id(("gutter-line", line))
+                    .id((
+                        "gutter-line",
+                        pane_id.wrapping_mul(100_000).wrapping_add(line as u64),
+                    ))
                     .absolute()
                     .top(px(slot.top))
                     .left_0()
@@ -3910,11 +4495,16 @@ impl RgideApp {
                     .active(|this| this.opacity(0.7))
                     .text_color(color)
                     .text_xs()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if is_main {
-                            this.run_active(cx);
-                        } else {
-                            this.toggle_breakpoint_line(line, cx);
+                    .on_click(cx.listener({
+                        let path = path.to_path_buf();
+                        move |this, _, _, cx| {
+                            this.layout.activate(pane_id, &path);
+                            this.sync_active_from_layout();
+                            if is_main {
+                                this.run_active(cx);
+                            } else {
+                                this.toggle_breakpoint_line(line, cx);
+                            }
                         }
                     }))
                     .context_menu(move |menu, _, _| {

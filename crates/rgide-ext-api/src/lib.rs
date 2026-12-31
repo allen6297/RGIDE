@@ -40,8 +40,8 @@ impl MenuTarget {
 /// How the host highlights a registered language.
 ///
 /// `Rules` uses the built-in lexer and the language's keyword and comment lists.
-/// `Ffi` is reserved for a later native highlighter. The host accepts the value
-/// and treats the language as plain text until that support lands.
+/// `Ffi` uses a native grammar for C, C++, Rust, Lua, Markdown, and HTML, and a
+/// built-in C-like lexer for any other language.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum HighlightEngine {
