@@ -11,7 +11,7 @@ Windows is the primary target. Linux and macOS are supported.
 - Tab close buttons use a close icon so they are not mistaken for unsaved markers
 - RoseGold syntax highlighting (vendored tree-sitter grammar from RoseGoldRust `890f606`)
 - Faint background tint for each `mod name { ... }` block; blocks with the same name share a color
-- Assign a custom module color in Settings; the choice is saved
+- Settings opens as an editor tab from the activity bar gear and the toolbar menu. Assign a custom module color there; the choice is saved
 - File-level `mod name;` declarations are not tinted
 - LSP diagnostics, completion, hover, and go-to-definition via `rosegold lsp`
 - Inline hints for parameter names and inferred types, from `rosegold lsp` when it answers and from the syntax tree otherwise. Turn them off in Settings. Hints are display-only and do not change the file or cursor positions
@@ -32,7 +32,7 @@ Windows is the primary target. Linux and macOS are supported.
 
 The editor never runs `rg` (ripgrep). It looks for the compiler in this order:
 
-1. The path saved in RGIDE settings (`Compiler…` or Settings)
+1. The path saved in RGIDE settings (the Settings tab, or `Compiler…`)
 2. The `ROSEGOLD_RG` environment variable
 3. `rosegold` on `PATH`
 

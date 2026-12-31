@@ -5,6 +5,7 @@
 use crate::grammar;
 use crate::settings::Settings;
 use std::collections::HashMap;
+use std::path::Path;
 use tree_sitter::{Node, Parser};
 
 /// One brace-delimited module block in a source file.
@@ -72,6 +73,57 @@ pub fn module_names(source: &str) -> Vec<String> {
         }
     }
     names
+}
+
+/// Module names from every `.rg` file under `root`, plus any extra sources.
+/// Names are unique and sorted so Settings can list the whole project.
+pub fn project_module_names(root: Option<&Path>, extra_sources: &[String]) -> Vec<String> {
+    let mut names = Vec::new();
+    if let Some(root) = root {
+        collect_project_modules(root, &mut names);
+    }
+    for source in extra_sources {
+        for name in module_names(source) {
+            if !names.iter().any(|existing| existing == &name) {
+                names.push(name);
+            }
+        }
+    }
+    names.sort();
+    names
+}
+
+fn collect_project_modules(dir: &Path, names: &mut Vec<String>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if path.is_dir() {
+            if matches!(
+                name.as_ref(),
+                ".git" | "target" | "node_modules" | ".hg" | ".svn"
+            ) {
+                continue;
+            }
+            collect_project_modules(&path, names);
+            continue;
+        }
+        if path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("rg"))
+            && let Ok(source) = std::fs::read_to_string(&path)
+        {
+            for module in module_names(&source) {
+                if !names.iter().any(|existing| existing == &module) {
+                    names.push(module);
+                }
+            }
+        }
+    }
 }
 
 /// Hex color for a module name, using a saved override when present.
@@ -264,6 +316,17 @@ mod util {
         assert_ne!(colors.get("inner"), colors.get("util"));
         let again = assigned_colors(&names, &Settings::default());
         assert_eq!(colors, again);
+    }
+
+    #[test]
+    fn project_scan_finds_mods_in_nested_files() {
+        let root = Path::new("examples/sample");
+        let names = project_module_names(Some(root), &[]);
+        assert!(names.iter().any(|name| name == "math"), "{names:?}");
+        assert!(names.iter().any(|name| name == "inner"), "{names:?}");
+        assert!(names.iter().any(|name| name == "util"), "{names:?}");
+        let empty = project_module_names(Some(Path::new("examples/hello")), &[]);
+        assert!(empty.is_empty(), "{empty:?}");
     }
 
     #[test]
