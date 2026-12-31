@@ -1,6 +1,7 @@
 //! RGIDE: RoseGold desktop editor.
 
 pub mod app;
+pub mod app_icon;
 pub mod breakpoints;
 pub mod commands;
 pub mod compiler;

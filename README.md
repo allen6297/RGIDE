@@ -82,6 +82,20 @@ target\release\rgide.exe path\to\folder
 target\release\rgide.exe path\to\file.rg
 ```
 
+Release builds use the optimized `[profile.release]` settings in `Cargo.toml` (`opt-level = 3` and a stripped binary). The Windows executable embeds `assets/rgide.ico`.
+
+### Windows installer
+
+Install [Inno Setup 6](https://jrsoftware.org/isinfo.php), then from the repository root:
+
+```bat
+powershell -File packaging\windows\build-installer.ps1
+```
+
+That builds `target\release\rgide.exe` and writes `target\installer\RGIDE-Setup-<version>.exe`. The installer adds a Start menu shortcut and can add a desktop shortcut. It does not install the RoseGold compiler.
+
+The **Package** GitHub Actions workflow builds the same installer on `windows-latest`. Run it from the Actions tab, or push a `v*` tag. The workflow uploads `RGIDE-Setup-<version>.exe` as an artifact. It does not publish a GitHub release.
+
 If `rosegold.exe` is not on `PATH`:
 
 ```bat
