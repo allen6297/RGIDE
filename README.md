@@ -18,10 +18,13 @@ Windows is the primary target. Linux and macOS are supported.
 - Gutter run button on `fn main`, click-to-toggle breakpoints that persist per file and follow line edits, and error or warning markers beside the git change markers. Marks and clicks follow the editor's laid-out rows, including while scrolling
 - Right-click menus on the explorer, tabs, editor, gutter, and terminal. Rename and delete keep open tabs, breakpoints, and the file tree in sync
 - Toolbar buttons, tabs, and other controls show hover and pressed feedback and use a pointer cursor. Disabled controls stay inactive
-- Debug with `rosegold dap`: continue, pause, step over, step in, step out, and stop. The Debug panel shows live output, the call stack, and variables. When the program waits on `io.read_line`, type the line in the Debug panel and press Enter
+- Activity bar beside the sidebar: Explorer, Source Control, Debug, Outline, Extensions, and Settings. Source Control and Debug open in that sidebar. The bottom panel stays the terminal
+- Outline lists modules and functions in the current file. Module rows use the same colors as `mod` blocks. Click a row to jump to that line. The module graph lists project files and the imports between them; click a module to open it
+- Run switcher for the interpreter (`rosegold run`), LLVM (`rosegold llvm --run`), and Wasm (`rosegold web --serve`). The chosen file, backend, and arguments are saved in `.rgide/run.json` for the open folder. If `llvm --run` cannot start, RGIDE links a native binary and runs that
+- Debug with `rosegold dap`: continue, pause, step over, step in, step out, and stop. The Debug view shows live output, the call stack, expandable variables, a watch list, a breakpoints list, and an evaluate box. Conditional breakpoints and hover evaluation are used when the adapter advertises `supportsConditionalBreakpoints` and `supportsEvaluateForHovers`. An older compiler still stops on every breakpoint and keeps the usual hover. When the program waits on `io.read_line`, type the line in the Debug view and press Enter
 - Format the current file
 - Run the current file in an integrated terminal so the program can read keyboard input
-- Git branch, explorer status marks, gutter change markers, and a Source Control panel to stage and commit
+- Git branch, explorer status marks, gutter change markers, and a Source Control view to stage and commit
 - Folders that are not git repositories are reported in the UI
 - Icon toolbar, menu (New File, Save All, Settings), and toggles that animate the explorer and output panels
 - Drag the explorer's right edge or the bottom panel's top edge to resize; hide and show restore the size you chose
@@ -45,7 +48,9 @@ Open `examples/sample/mods.rg` to see module tints. Open `examples/sample/ask.rg
 
 Debug starts `rosegold dap` from the configured compiler. Launch sends `program`, `cwd`, `args`, and `stopOnEntry`. Program output arrives as DAP `output` events. If the installed compiler has no `dap` command, RGIDE says so and does not start a session. Click the gutter beside a line to toggle a breakpoint, or press F9. Click the run mark on `fn main` to run the file. Right-click the explorer, a tab, the editor, the gutter, or the terminal for the matching actions.
 
-Run links a native binary with `rosegold llvm --link` when `clang` is available, then starts that program in the terminal. Native `print` flushes stdout, so prompts appear before input. `rosegold run` currently keeps interpreter output until the process exits; RGIDE falls back to that command if linking fails. Collapsed explorer folders stay collapsed across git refreshes, tab switches, and panel toggles. Drag a panel edge to resize it; hiding and showing the panel restores that size.
+The toolbar backend button cycles Interpreter, LLVM, and Wasm. Interpreter runs `rosegold run <file> [args...]`. LLVM runs `rosegold llvm --run <file> [args...]`. Wasm runs `rosegold web <file> -o <html> --serve` and prints the local URL in the terminal. A compiler that streams `print` shows prompts before `io.read_line`. The native-link path is only a fallback when `llvm --run` fails to start. Collapsed explorer folders stay collapsed across git refreshes, tab switches, and panel toggles. Drag a panel edge to resize it; hiding and showing the panel restores that size.
+
+The Extensions view is a placeholder. Part 2 can register buttons and languages through the same activity list.
 
 ## Windows build and run
 
