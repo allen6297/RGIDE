@@ -105,6 +105,32 @@ fn compiler_names(name: &str) -> Vec<String> {
     }
 }
 
+/// Ask `rosegold version` and return the first non-empty output line.
+pub fn compiler_version(path: &Path) -> Result<String, String> {
+    let output = Command::new(path)
+        .arg("version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|err| format!("Could not run {}: {err}", path.display()))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let line = stdout
+        .lines()
+        .chain(stderr.lines())
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    if output.status.success() && !line.is_empty() {
+        Ok(line.to_string())
+    } else if !line.is_empty() {
+        Err(line.to_string())
+    } else {
+        Err(format!("{} did not print a version", path.display()))
+    }
+}
+
 pub fn missing_compiler_message(lookup: &CompilerLookup) -> Option<String> {
     match lookup {
         CompilerLookup::Found(_) => None,
@@ -255,6 +281,15 @@ mod tests {
             other => panic!("expected PATH compiler, got {other:?}"),
         }
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn version_command_reads_rosegold_when_installed() {
+        let CompilerLookup::Found(found) = find_compiler(None) else {
+            return;
+        };
+        let version = compiler_version(&found.path).expect("rosegold version");
+        assert!(version.contains("version"), "{version}");
     }
 
     #[test]

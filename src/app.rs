@@ -44,6 +44,7 @@ use gpui_component::input::{
 use gpui_component::list::ListItem;
 use gpui_component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_component::status_bar::StatusBar;
+use gpui_component::switch::Switch;
 use gpui_component::tree::{TreeEvent, TreeItem, TreeState, tree};
 use gpui_component::{ActiveTheme, IconName, Root, Sizable, TitleBar, h_flex, v_flex};
 use lsp_types::InlayHint;
@@ -191,7 +192,11 @@ pub struct RgideApp {
     panel_dragged: bool,
     explorer_drag: Option<(f32, f32)>,
     output_drag: Option<(f32, f32)>,
-    settings_open: bool,
+    settings_tab: bool,
+    settings_active: bool,
+    compiler_input: Entity<InputState>,
+    compiler_version: Option<String>,
+    compiler_version_error: Option<String>,
     status: String,
     poll_armed: bool,
     folder_expansion: FolderExpansion,
@@ -240,6 +245,10 @@ impl RgideApp {
         let repl_input = cx.new(|cx| InputState::new(window, cx).placeholder("Evaluate or assign"));
         let condition_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Breakpoint condition"));
+        let compiler_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Path to rosegold, or leave empty to search PATH")
+        });
         let color_picker = cx.new(|cx| ColorPickerState::new(window, cx));
         let show_explorer = settings.show_explorer;
         let show_output = settings.show_output;
@@ -276,7 +285,11 @@ impl RgideApp {
             panel_dragged: false,
             explorer_drag: None,
             output_drag: None,
-            settings_open: false,
+            settings_tab: false,
+            settings_active: false,
+            compiler_input: compiler_input.clone(),
+            compiler_version: None,
+            compiler_version_error: None,
             status: "Ready".into(),
             poll_armed: false,
             folder_expansion: FolderExpansion::default(),
@@ -338,7 +351,26 @@ impl RgideApp {
         });
         app._subscriptions.push(tree_sub);
 
+        let compiler_sub = cx.subscribe_in(&compiler_input, window, {
+            move |this, state, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change | InputEvent::PressEnter { .. }) {
+                    this.apply_compiler_input(state.read(cx).value().to_string(), cx);
+                }
+            }
+        });
+        app._subscriptions.push(compiler_sub);
+        let initial_compiler = app
+            .settings
+            .compiler_path
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_default();
+        compiler_input.update(cx, |input, cx| {
+            input.set_value(initial_compiler, window, cx);
+        });
+
         app.refresh_compiler_status();
+        app.refresh_compiler_version();
         app.reload_extensions(cx);
         if let Some(folder) = launch.folder.clone() {
             app.open_folder_path(folder, window, cx);
@@ -359,6 +391,66 @@ impl RgideApp {
         } else if let CompilerLookup::Found(found) = &self.compiler {
             self.status = format!("Compiler: {}", found.path.display());
         }
+        self.refresh_compiler_version();
+    }
+
+    fn refresh_compiler_version(&mut self) {
+        self.compiler_version = None;
+        self.compiler_version_error = None;
+        let CompilerLookup::Found(found) = &self.compiler else {
+            self.compiler_version_error = compiler::missing_compiler_message(&self.compiler);
+            return;
+        };
+        match compiler::compiler_version(&found.path) {
+            Ok(version) => self.compiler_version = Some(version),
+            Err(err) => self.compiler_version_error = Some(err),
+        }
+    }
+
+    fn apply_compiler_input(&mut self, value: String, cx: &mut Context<Self>) {
+        let trimmed = value.trim();
+        let next = if trimmed.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(trimmed))
+        };
+        if self.settings.compiler_path == next {
+            return;
+        }
+        self.settings.compiler_path = next;
+        let _ = self.settings.save();
+        self.compiler = compiler::find_compiler(self.settings.compiler_path.as_deref());
+        self.refresh_compiler_status();
+        self.start_lsp(cx);
+        self.attach_lsp_providers(cx);
+        cx.notify();
+    }
+
+    fn open_settings_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_tab = true;
+        self.settings_active = true;
+        self.graph_active = false;
+        let value = self
+            .settings
+            .compiler_path
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_default();
+        self.compiler_input.update(cx, |input, cx| {
+            input.set_value(value, window, cx);
+        });
+        self.refresh_compiler_version();
+        cx.notify();
+    }
+
+    fn project_modules(&self) -> Vec<String> {
+        let extras: Vec<String> = self
+            .workspace
+            .tabs
+            .iter()
+            .map(|tab| tab.current_text.clone())
+            .collect();
+        mod_blocks::project_module_names(self.workspace.root.as_deref(), &extras)
     }
 
     fn start_lsp(&mut self, cx: &mut Context<Self>) {
@@ -549,6 +641,7 @@ impl RgideApp {
         }
         self.workspace.active = Some(ix);
         self.graph_active = false;
+        self.settings_active = false;
         if let Some(lsp) = &self.lsp
             && let Some(tab) = self.workspace.tabs.get(ix)
         {
@@ -937,6 +1030,7 @@ impl RgideApp {
         self.reload_project_views();
         self.graph_tab = true;
         self.graph_active = true;
+        self.settings_active = false;
         cx.notify();
     }
 
@@ -1508,12 +1602,15 @@ impl RgideApp {
         cx.spawn_in(window, async move |_, window| {
             let path = rx.await.ok()?.ok()??.into_iter().next()?;
             window
-                .update(|_window, cx| {
+                .update(|window, cx| {
                     view.update(cx, |this, cx| {
-                        this.settings.compiler_path = Some(path);
+                        this.settings.compiler_path = Some(path.clone());
                         let _ = this.settings.save();
                         this.compiler =
                             compiler::find_compiler(this.settings.compiler_path.as_deref());
+                        this.compiler_input.update(cx, |input, cx| {
+                            input.set_value(path.display().to_string(), window, cx);
+                        });
                         this.refresh_compiler_status();
                         this.start_lsp(cx);
                         this.attach_lsp_providers(cx);
@@ -2467,12 +2564,17 @@ impl Render for RgideApp {
             debugging: self.debug.is_some(),
         });
         let titles = self.workspace.tab_titles();
-        let title = self
-            .workspace
-            .active
-            .and_then(|ix| titles.get(ix))
-            .map(|tab| format!("RGIDE — {tab}"))
-            .unwrap_or_else(|| "RGIDE".into());
+        let title = if self.settings_active {
+            "RGIDE — Settings".into()
+        } else if self.graph_active {
+            "RGIDE — Module graph".into()
+        } else {
+            self.workspace
+                .active
+                .and_then(|ix| titles.get(ix))
+                .map(|tab| format!("RGIDE — {tab}"))
+                .unwrap_or_else(|| "RGIDE".into())
+        };
         let branch = self.git.branch_label();
 
         v_flex()
@@ -2544,9 +2646,8 @@ impl Render for RgideApp {
             )
             .on_action(cx.listener(|this, _: &ToggleExplorer, _, cx| this.toggle_explorer(cx)))
             .on_action(cx.listener(|this, _: &ToggleOutput, _, cx| this.toggle_output(cx)))
-            .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
-                this.settings_open = true;
-                cx.notify();
+            .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
+                this.open_settings_tab(window, cx);
             }))
             .on_action(|_: &Quit, _, cx| cx.quit())
             .on_drag_move(
@@ -2609,9 +2710,6 @@ impl Render for RgideApp {
                     })
                     .child(self.render_output_slot(cx)),
             )
-            .when(self.settings_open, |this| {
-                this.child(self.render_settings_overlay(cx))
-            })
             .when(self.condition_prompt.is_some(), |this| {
                 this.child(self.render_condition_prompt(cx))
             })
@@ -2729,7 +2827,11 @@ impl RgideApp {
             .gap_1()
             .items_center();
         for view in panels::builtin_views() {
-            let selected = self.activity == *view;
+            let selected = if *view == ActivityView::Settings {
+                self.settings_active
+            } else {
+                self.activity == *view && !self.settings_active
+            };
             let icon = match view {
                 ActivityView::Explorer => IconName::Folder,
                 ActivityView::SourceControl => IconName::Github,
@@ -2754,9 +2856,14 @@ impl RgideApp {
                             .icon(icon)
                             .tooltip(view.label())
                             .when(selected, |this| this.primary())
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if *view == ActivityView::Settings {
+                                    this.open_settings_tab(window, cx);
+                                    return;
+                                }
                                 this.activity = *view;
                                 this.show_explorer = true;
+                                this.settings_active = false;
                                 if *view == ActivityView::SourceControl {
                                     this.refresh_git(cx);
                                 }
@@ -3008,40 +3115,6 @@ impl RgideApp {
             body = body.child(row);
         }
         body
-    }
-
-    fn render_settings_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        v_flex()
-            .p_2()
-            .gap_2()
-            .child(
-                Button::new("side-settings")
-                    .ghost()
-                    .cursor_pointer()
-                    .small()
-                    .label("Open settings")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.settings_open = true;
-                        cx.notify();
-                    })),
-            )
-            .child(div().text_xs().child("Run configuration"))
-            .child(
-                Button::new("side-backend")
-                    .ghost()
-                    .cursor_pointer()
-                    .small()
-                    .dropdown_caret(true)
-                    .label(format!(
-                        "Backend: {}",
-                        self.run_configs
-                            .active_config()
-                            .map(|config| config.backend.label())
-                            .unwrap_or("Interpreter")
-                    ))
-                    .dropdown_menu(Self::backend_menu),
-            )
-            .child(Input::new(&self.run_args).small())
     }
 
     fn render_toolbar(
@@ -3368,10 +3441,7 @@ impl RgideApp {
                 let body = self.render_extensions(cx).into_any_element();
                 self.render_side_panel("Extensions", body, cx)
             }
-            ActivityView::Settings => {
-                let body = self.render_settings_panel(cx).into_any_element();
-                self.render_side_panel("Settings", body, cx)
-            }
+            ActivityView::Settings => self.render_explorer_panel(cx).into_any_element(),
         }
     }
 
@@ -3490,7 +3560,8 @@ impl RgideApp {
             .overflow_x_hidden();
         let titles = self.workspace.tab_titles();
         for (ix, tab) in self.workspace.tabs.iter().enumerate() {
-            let active = !self.graph_active && self.workspace.active == Some(ix);
+            let active =
+                !self.graph_active && !self.settings_active && self.workspace.active == Some(ix);
             let title = titles.get(ix).cloned().unwrap_or_else(|| tab.title());
             row = row.child(
                 h_flex()
@@ -3522,6 +3593,7 @@ impl RgideApp {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.workspace.active = Some(ix);
                         this.graph_active = false;
+                        this.settings_active = false;
                         cx.notify();
                     }))
                     .context_menu({
@@ -3568,6 +3640,43 @@ impl RgideApp {
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.graph_active = true;
+                        this.settings_active = false;
+                        cx.notify();
+                    })),
+            );
+        }
+        if self.settings_tab {
+            row = row.child(
+                h_flex()
+                    .id("tab-settings")
+                    .px_2()
+                    .h_full()
+                    .gap_1()
+                    .items_center()
+                    .cursor_pointer()
+                    .when(self.settings_active, |this| this.bg(cx.theme().tab_active))
+                    .when(!self.settings_active, |this| {
+                        this.hover(|this| this.bg(cx.theme().accent))
+                    })
+                    .child(div().text_sm().child("Settings"))
+                    .child(
+                        Button::new("close-settings")
+                            .ghost()
+                            .cursor_pointer()
+                            .small()
+                            .compact()
+                            .icon(IconName::Close)
+                            .tooltip("Close settings")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.settings_tab = false;
+                                this.settings_active = false;
+                                cx.notify();
+                            })),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.settings_active = true;
+                        this.graph_active = false;
                         cx.notify();
                     })),
             );
@@ -3648,6 +3757,9 @@ impl RgideApp {
     }
 
     fn render_editor(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.settings_active {
+            return self.render_settings_tab(cx).into_any_element();
+        }
         if self.graph_active {
             return self.render_module_graph(cx).into_any_element();
         }
@@ -4251,19 +4363,33 @@ impl RgideApp {
         }
     }
 
-    fn render_settings_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let names = self
-            .workspace
-            .active_tab()
-            .map(|tab| mod_blocks::module_names(&tab.current_text))
-            .unwrap_or_default();
+    fn render_settings_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let names = self.project_modules();
         let assigned = mod_blocks::assigned_colors(&names, &self.settings);
-        let mut list = v_flex().gap_2();
+        let compiler_detail = if let Some(error) = &self.compiler_version_error {
+            error.clone()
+        } else if let CompilerLookup::Found(found) = &self.compiler {
+            let version = self
+                .compiler_version
+                .clone()
+                .unwrap_or_else(|| "version unavailable".into());
+            format!("{} — {version}", found.path.display())
+        } else {
+            "RoseGold compiler not found.".into()
+        };
+        let backend = self
+            .run_configs
+            .active_config()
+            .map(|config| config.backend.label())
+            .unwrap_or("Interpreter");
+
+        let mut colors = v_flex().gap_2();
         if names.is_empty() {
-            list = list.child(
+            colors = colors.child(
                 div()
                     .text_sm()
-                    .child("Open a file with `mod name { ... }` blocks to assign colors."),
+                    .text_color(cx.theme().muted_foreground)
+                    .child("No mod blocks in the open project."),
             );
         }
         for (ix, name) in names.into_iter().enumerate() {
@@ -4271,99 +4397,187 @@ impl RgideApp {
                 .get(&name)
                 .cloned()
                 .unwrap_or_else(|| mod_blocks::color_for_module(&name, &self.settings));
-            let mut row = h_flex().gap_1().items_center().child(
-                div()
-                    .w(px(120.))
-                    .text_sm()
-                    .child(format!("{name}  {current}")),
-            );
+            let swatch = mod_blocks::rgb_u32(&current).unwrap_or(0xffffff);
+            let custom = self.settings.module_colors.contains_key(&name);
+            let pick_name = name.clone();
+            let reset_name = name.clone();
+            let mut row = h_flex()
+                .gap_2()
+                .items_center()
+                .child(
+                    div()
+                        .id(("mod-swatch", ix))
+                        .w(px(18.))
+                        .h(px(18.))
+                        .rounded(px(3.))
+                        .bg(rgb(swatch))
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.color_target = Some(pick_name.clone());
+                            cx.notify();
+                        })),
+                )
+                .child(div().w(px(120.)).text_sm().child(name.clone()))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(current),
+                );
             for (p, hex) in DEFAULT_PALETTE.iter().enumerate() {
-                let name = name.clone();
+                let preset_name = name.clone();
                 let hex = *hex;
-                let swatch = mod_blocks::rgb_u32(hex).unwrap_or(0xffffff);
+                let preset = mod_blocks::rgb_u32(hex).unwrap_or(0xffffff);
                 row = row.child(
                     div()
                         .id(("swatch", ix * 16 + p))
                         .w(px(16.))
                         .h(px(16.))
                         .rounded(px(3.))
-                        .bg(rgb(swatch))
+                        .bg(rgb(preset))
                         .cursor_pointer()
+                        .hover(|this| this.border_1().border_color(cx.theme().primary))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.color_target = Some(name.clone());
-                            this.assign_preset(name.clone(), hex, cx);
+                            this.color_target = Some(preset_name.clone());
+                            this.assign_preset(preset_name.clone(), hex, cx);
                         })),
                 );
             }
-            let pick_name = name.clone();
             row = row.child(
-                Button::new(("pick", ix))
+                Button::new(("reset-color", ix))
                     .ghost()
                     .cursor_pointer()
                     .small()
-                    .label("Custom")
+                    .label("Reset")
+                    .disabled(!custom)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.color_target = Some(pick_name.clone());
+                        this.settings.clear_module_color(&reset_name);
+                        this.persist_settings();
+                        this.refresh_active_decorations(cx);
                         cx.notify();
                     })),
             );
-            list = list.child(row);
+            colors = colors.child(row);
         }
 
         div()
-            .id("settings-overlay")
-            .absolute()
-            .top(px(48.))
-            .right(px(16.))
-            .w(px(420.))
-            .p_3()
+            .id("settings-tab")
+            .size_full()
+            .overflow_y_scroll()
             .bg(cx.theme().background)
-            .border_1()
-            .border_color(cx.theme().border)
-            .rounded(cx.theme().radius)
+            .p_4()
             .child(
                 v_flex()
-                    .gap_2()
-                    .child(div().text_sm().child("Settings"))
-                    .child(
-                        Button::new("settings-compiler")
-                            .ghost()
-                            .cursor_pointer()
-                            .small()
-                            .label("Choose compiler…")
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.prompt_compiler(window, cx)),
+                    .gap_4()
+                    .max_w(px(720.))
+                    .child(div().text_lg().child("Settings"))
+                    .child(settings_section(
+                        "Compiler",
+                        v_flex()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(div().flex_1().child(Input::new(&self.compiler_input)))
+                                    .child(
+                                        Button::new("settings-compiler-browse")
+                                            .ghost()
+                                            .cursor_pointer()
+                                            .small()
+                                            .label("Browse")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.prompt_compiler(window, cx)
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(if self.compiler_version_error.is_some() {
+                                        cx.theme().danger
+                                    } else {
+                                        cx.theme().muted_foreground
+                                    })
+                                    .child(compiler_detail),
                             ),
-                    )
-                    .child(
-                        Button::new("settings-hints")
-                            .ghost()
-                            .cursor_pointer()
-                            .small()
-                            .label(if self.settings.show_inlay_hints {
-                                "Inline hints: on"
-                            } else {
-                                "Inline hints: off"
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_inlay_hints(cx))),
-                    )
-                    .child(div().text_xs().child("Module colors"))
-                    .child(list)
-                    .when(self.color_target.is_some(), |this| {
-                        this.child(ColorPicker::new(&self.color_picker))
-                    })
-                    .child(
-                        Button::new("settings-close")
-                            .cursor_pointer()
-                            .small()
-                            .label("Close")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.settings_open = false;
-                                cx.notify();
+                        cx,
+                    ))
+                    .child(settings_section(
+                        "Editor",
+                        Switch::new("settings-hints")
+                            .checked(self.settings.show_inlay_hints)
+                            .label("Inline hints")
+                            .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                if this.settings.show_inlay_hints != *checked {
+                                    this.toggle_inlay_hints(cx);
+                                }
                             })),
-                    ),
+                        cx,
+                    ))
+                    .child(settings_section(
+                        "Run",
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(div().text_sm().child("Default backend"))
+                            .child(
+                                Button::new("settings-backend")
+                                    .ghost()
+                                    .cursor_pointer()
+                                    .small()
+                                    .dropdown_caret(true)
+                                    .label(backend)
+                                    .dropdown_menu(Self::backend_menu),
+                            ),
+                        cx,
+                    ))
+                    .child(settings_section(
+                        "Module colors",
+                        v_flex()
+                            .gap_2()
+                            .child(colors)
+                            .when(self.color_target.is_some(), |this| {
+                                this.child(ColorPicker::new(&self.color_picker))
+                            }),
+                        cx,
+                    ))
+                    .child(settings_section(
+                        "Extensions",
+                        h_flex().child(
+                            Button::new("settings-extensions")
+                                .ghost()
+                                .cursor_pointer()
+                                .small()
+                                .label("Open Extensions")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.activity = ActivityView::Extensions;
+                                    this.show_explorer = true;
+                                    this.settings_active = false;
+                                    cx.notify();
+                                })),
+                        ),
+                        cx,
+                    )),
             )
     }
+}
+
+fn settings_section(title: &str, body: impl IntoElement, cx: &App) -> impl IntoElement {
+    v_flex()
+        .gap_2()
+        .child(div().text_sm().child(title.to_string()))
+        .child(
+            div()
+                .p_3()
+                .rounded(cx.theme().radius)
+                .border_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().sidebar)
+                .child(body),
+        )
 }
 
 pub fn open_main_window(launch: Launch, cx: &mut App) {

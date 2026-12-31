@@ -111,6 +111,10 @@ impl Settings {
         self.module_colors
             .insert(name.to_string(), crate::mod_blocks::normalize_hex(hex));
     }
+
+    pub fn clear_module_color(&mut self, name: &str) {
+        self.module_colors.remove(name);
+    }
 }
 
 pub fn settings_path() -> PathBuf {
