@@ -2175,7 +2175,8 @@ impl RgideApp {
         self.workspace.active = path.and_then(|path| self.tab_index(&path));
     }
 
-    fn save_layout(&self) {
+    fn save_layout(&mut self) {
+        self.layout.close_empty_panes();
         if let Some(root) = &self.workspace.root {
             let _ = self.layout.save(root);
         }
@@ -2187,6 +2188,7 @@ impl RgideApp {
         };
         let mut layout = Layout::load(&root);
         layout.retain_existing(|path| path.is_file());
+        layout.close_empty_panes();
         let paths: Vec<PathBuf> = layout
             .panes()
             .iter()
@@ -3977,7 +3979,8 @@ impl Render for RgideApp {
                 TitleBar::new().child(
                     h_flex()
                         .w_full()
-                        .px_2()
+                        .px_3()
+                        .items_center()
                         .justify_between()
                         .child(div().text_sm().child(title))
                         .child(self.render_toolbar(toolbar, cx)),
@@ -4034,6 +4037,8 @@ impl Render for RgideApp {
             })
             .child(
                 StatusBar::new()
+                    .px_3()
+                    .py_1()
                     .left(div().text_xs().child(self.status.clone()))
                     .right(
                         h_flex()
@@ -4650,7 +4655,7 @@ impl RgideApp {
             .bg(cx.theme().sidebar)
             .border_r_1()
             .border_color(cx.theme().border)
-            .py_1()
+            .py_2()
             .gap_1()
             .items_center();
         for view in panels::builtin_views() {
@@ -4673,7 +4678,9 @@ impl RgideApp {
                     .flex()
                     .justify_center()
                     .when(selected, |this| {
-                        this.border_l_2().border_color(cx.theme().primary)
+                        this.border_l_2()
+                            .border_color(cx.theme().primary)
+                            .bg(cx.theme().accent)
                     })
                     .child(
                         Button::new(view.id())
@@ -4716,7 +4723,15 @@ impl RgideApp {
             .h_full()
             .bg(cx.theme().sidebar)
             .text_color(cx.theme().sidebar_foreground)
-            .child(div().px_2().py_1().text_xs().child(title.to_string()))
+            .child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .text_xs()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(title.to_string()),
+            )
             .child(div().flex_1().min_h(px(0.)).overflow_hidden().child(body))
             .into_any_element()
     }
@@ -4973,6 +4988,8 @@ impl RgideApp {
         h_flex()
             .id("toolbar")
             .gap_1()
+            .items_center()
+            .px_1()
             // The title bar marks its whole content as a Windows drag caption.
             // Without this, caption hit-testing swallows the button clicks.
             .occlude()
@@ -5044,12 +5061,13 @@ impl RgideApp {
                     .tooltip("Save")
                     .on_click(cx.listener(|this, _, _, cx| this.save_active(cx))),
             )
+            .child(toolbar_separator(cx))
             .child(
                 Button::new("split-right")
                     .ghost()
                     .cursor_pointer()
                     .small()
-                    .label("Split Right")
+                    .icon(icons::lucide(LucideIcon::Columns2))
                     .tooltip("Split the editor right")
                     .on_click(cx.listener(|this, _, _, cx| this.split_editor(Axis::Right, cx))),
             )
@@ -5058,7 +5076,7 @@ impl RgideApp {
                     .ghost()
                     .cursor_pointer()
                     .small()
-                    .label("Split Down")
+                    .icon(icons::lucide(LucideIcon::Rows2))
                     .tooltip("Split the editor down")
                     .on_click(cx.listener(|this, _, _, cx| this.split_editor(Axis::Down, cx))),
             )
@@ -5067,10 +5085,12 @@ impl RgideApp {
                     .ghost()
                     .cursor_pointer()
                     .small()
-                    .label("Format")
+                    .icon(icons::lucide(LucideIcon::WandSparkles))
+                    .tooltip("Format")
                     .disabled(!toolbar.format)
                     .on_click(cx.listener(|this, _, window, cx| this.format_active(window, cx))),
             )
+            .child(toolbar_separator(cx))
             .child(
                 Button::new("run")
                     .primary()
@@ -5117,7 +5137,7 @@ impl RgideApp {
                     .ghost()
                     .cursor_pointer()
                     .small()
-                    .label("Debug")
+                    .icon(icons::lucide(LucideIcon::Bug))
                     .tooltip("Start debugging")
                     .disabled(!toolbar.debug)
                     .on_click(cx.listener(|this, _, _, cx| this.start_debug(cx))),
@@ -5188,6 +5208,7 @@ impl RgideApp {
                     .disabled(!toolbar.stop)
                     .on_click(cx.listener(|this, _, _, cx| this.stop_run(cx))),
             )
+            .child(toolbar_separator(cx))
             .child(
                 Button::new("toggle-explorer")
                     .ghost()
@@ -5349,18 +5370,24 @@ impl RgideApp {
             .bg(cx.theme().sidebar)
             .text_color(cx.theme().sidebar_foreground)
             .child(
-                div().px_2().py_1().text_xs().child(
-                    self.workspace
-                        .root
-                        .as_ref()
-                        .map(|p| {
-                            p.file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or("Folder")
-                                .to_string()
-                        })
-                        .unwrap_or_else(|| "No folder open".into()),
-                ),
+                div()
+                    .px_3()
+                    .py_2()
+                    .text_xs()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        self.workspace
+                            .root
+                            .as_ref()
+                            .map(|p| {
+                                p.file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("Folder")
+                                    .to_string()
+                            })
+                            .unwrap_or_else(|| "No folder open".into()),
+                    ),
             )
             .child(
                 div().flex_1().min_h(px(0.)).overflow_hidden().child(
@@ -5658,7 +5685,8 @@ impl RgideApp {
         let mut row = h_flex()
             .id(("pane-tabs", pane_id))
             .w_full()
-            .h(px(32.))
+            .h(px(36.))
+            .px_1()
             .bg(cx.theme().tab_bar)
             .border_b_1()
             .border_color(cx.theme().border)
@@ -5694,14 +5722,19 @@ impl RgideApp {
             row = row.child(
                 h_flex()
                     .id(("tab", pane_id.wrapping_mul(10_000).wrapping_add(ix as u64)))
-                    .px_2()
+                    .px_3()
                     .h_full()
-                    .gap_1()
+                    .gap_2()
                     .items_center()
                     .cursor_pointer()
-                    .when(active, |this| this.bg(cx.theme().tab_active))
+                    .when(active, |this| {
+                        this.bg(cx.theme().tab_active)
+                            .border_b_2()
+                            .border_color(cx.theme().primary)
+                    })
                     .when(!active, |this| {
-                        this.hover(|this| this.bg(cx.theme().accent))
+                        this.text_color(cx.theme().muted_foreground)
+                            .hover(|this| this.bg(cx.theme().accent))
                     })
                     .active(|this| this.opacity(0.8))
                     .child(
@@ -5856,7 +5889,7 @@ impl RgideApp {
                 .items_center()
                 .justify_center()
                 .text_color(cx.theme().muted_foreground)
-                .child("Open a folder or a .rg file")
+                .child("Open a file from the explorer")
                 .into_any_element();
         };
         if self.opens_as_image(&path) {
@@ -6261,6 +6294,8 @@ impl RgideApp {
                     .px_2()
                     .py_1()
                     .gap_1()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
                     .child(
                         Button::new("tab-terminal")
                             .ghost()
@@ -6268,6 +6303,9 @@ impl RgideApp {
                             .small()
                             .icon(icons::lucide(LucideIcon::Terminal))
                             .label("Terminal")
+                            .when(self.bottom_tab == BottomTab::Terminal, |this| {
+                                this.primary()
+                            })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.bottom_tab = BottomTab::Terminal;
                                 if !this.terminal_running {
@@ -6284,6 +6322,7 @@ impl RgideApp {
                             .small()
                             .icon(icons::lucide(LucideIcon::Bug))
                             .label("Debug")
+                            .when(self.bottom_tab == BottomTab::Debug, |this| this.primary())
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.bottom_tab = BottomTab::Debug;
                                 cx.notify();
@@ -6296,6 +6335,9 @@ impl RgideApp {
                             .small()
                             .icon(icons::lucide(LucideIcon::CircleX))
                             .label("Problems")
+                            .when(self.bottom_tab == BottomTab::Problems, |this| {
+                                this.primary()
+                            })
                             .on_click(cx.listener(|this, _, _, cx| this.show_problems(cx))),
                     )
                     .child(
@@ -6305,6 +6347,9 @@ impl RgideApp {
                             .small()
                             .icon(icons::lucide(LucideIcon::Search))
                             .label("References")
+                            .when(self.bottom_tab == BottomTab::References, |this| {
+                                this.primary()
+                            })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.bottom_tab = BottomTab::References;
                                 this.show_output = true;
@@ -6318,6 +6363,7 @@ impl RgideApp {
                             .small()
                             .icon(icons::lucide(LucideIcon::Search))
                             .label("Search")
+                            .when(self.bottom_tab == BottomTab::Search, |this| this.primary())
                             .on_click(cx.listener(|this, _, _, cx| this.show_search(cx))),
                     )
                     .child(
@@ -6327,6 +6373,7 @@ impl RgideApp {
                             .small()
                             .icon(icons::lucide(LucideIcon::FlaskConical))
                             .label("Tests")
+                            .when(self.bottom_tab == BottomTab::Tests, |this| this.primary())
                             .on_click(cx.listener(|this, _, _, cx| this.show_tests(cx))),
                     )
                     .child(
@@ -6336,6 +6383,7 @@ impl RgideApp {
                             .small()
                             .icon(icons::lucide(LucideIcon::Terminal))
                             .label("REPL")
+                            .when(self.bottom_tab == BottomTab::Repl, |this| this.primary())
                             .on_click(cx.listener(|this, _, _, cx| this.show_repl(cx))),
                     ),
             )
@@ -8391,4 +8439,13 @@ impl RgideApp {
             .child(body)
             .into_any_element()
     }
+}
+
+fn toolbar_separator(cx: &App) -> impl IntoElement {
+    div()
+        .w(px(1.))
+        .h(px(16.))
+        .mx_1()
+        .flex_none()
+        .bg(cx.theme().border)
 }

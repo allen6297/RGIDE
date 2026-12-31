@@ -245,6 +245,44 @@ impl Layout {
                 }
             }
         }
+        self.close_empty_panes();
+    }
+
+    /// Drop panes that have no tabs when another pane is still open.
+    ///
+    /// A restored split can keep an empty side after its files were closed or
+    /// never copied. One empty pane stays, so the window still has an editor.
+    pub fn close_empty_panes(&mut self) {
+        if self.panes().len() <= 1 {
+            return;
+        }
+        let any_tabs = self.panes().iter().any(|pane| !pane.tabs.is_empty());
+        let keep = if self
+            .pane(self.focused)
+            .is_some_and(|pane| !any_tabs || !pane.tabs.is_empty())
+        {
+            self.focused
+        } else {
+            self.panes()
+                .iter()
+                .find(|pane| !any_tabs || !pane.tabs.is_empty())
+                .map(|pane| pane.id)
+                .unwrap_or(self.focused)
+        };
+        let empty: Vec<u64> = self
+            .panes()
+            .iter()
+            .filter(|pane| pane.tabs.is_empty() && pane.id != keep)
+            .map(|pane| pane.id)
+            .collect();
+        for id in empty {
+            if self.panes().len() > 1 {
+                self.close_pane(id);
+            }
+        }
+        if self.pane(self.focused).is_none() {
+            self.focused = first_pane(&self.root).map(|pane| pane.id).unwrap_or(1);
+        }
     }
 
     fn alloc(&mut self) -> u64 {
@@ -463,5 +501,59 @@ mod tests {
         let loaded = Layout::load(&dir);
         assert_eq!(loaded.panes().len(), 2);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn empty_split_panes_close_when_another_pane_has_tabs() {
+        let mut layout = Layout::default();
+        layout.open_in_focused(PathBuf::from("main.rg"));
+        let filled = layout.focused;
+        let empty = layout.split_focused(Axis::Right);
+        if let Some(pane) = layout.pane_mut(empty) {
+            pane.tabs.clear();
+            pane.active = None;
+        }
+        layout.focused = filled;
+        layout.close_empty_panes();
+        assert_eq!(layout.panes().len(), 1);
+        assert!(layout.contains_path(Path::new("main.rg")));
+        assert_eq!(layout.focused, filled);
+    }
+
+    #[test]
+    fn saved_split_with_an_empty_side_loads_and_collapses() {
+        let json = r#"{
+          "root": {
+            "kind": "split",
+            "id": 3,
+            "axis": "right",
+            "ratio": 0.5,
+            "first": {"kind": "pane", "id": 1, "tabs": [], "active": null, "preview": false},
+            "second": {
+              "kind": "pane",
+              "id": 2,
+              "tabs": ["main.rg"],
+              "active": "main.rg",
+              "preview": false
+            }
+          },
+          "focused": 2,
+          "next_id": 4
+        }"#;
+        let mut layout: Layout = serde_json::from_str(json).unwrap();
+        layout.close_empty_panes();
+        assert_eq!(layout.panes().len(), 1);
+        assert_eq!(
+            layout.focused_pane().active.clone(),
+            Some(PathBuf::from("main.rg"))
+        );
+    }
+
+    #[test]
+    fn a_single_empty_pane_is_kept() {
+        let mut layout = Layout::default();
+        layout.close_empty_panes();
+        assert_eq!(layout.panes().len(), 1);
+        assert!(layout.focused_pane().tabs.is_empty());
     }
 }
