@@ -64,6 +64,33 @@ pub struct Settings {
     /// Optional debug adapter command. Empty means `<compiler> dap`.
     #[serde(default)]
     pub debug_adapter: Option<String>,
+    /// `dark` or `light`.
+    #[serde(default = "default_theme")]
+    pub theme: String,
+    /// `off`, `delay`, or `focus`.
+    #[serde(default = "default_autosave")]
+    pub autosave: String,
+    /// Delay in milliseconds when auto-save is `delay`.
+    #[serde(default = "default_autosave_delay")]
+    pub autosave_delay_ms: u64,
+    /// Show inline blame for the current line.
+    #[serde(default)]
+    pub inline_blame: bool,
+    /// User keybinding overrides, command id to chord.
+    #[serde(default)]
+    pub keybindings: crate::keybindings::KeybindingOverrides,
+}
+
+fn default_theme() -> String {
+    "dark".into()
+}
+
+fn default_autosave() -> String {
+    "off".into()
+}
+
+fn default_autosave_delay() -> u64 {
+    1000
 }
 
 impl Default for Settings {
@@ -77,6 +104,11 @@ impl Default for Settings {
             output_height: DEFAULT_OUTPUT_HEIGHT,
             show_inlay_hints: true,
             debug_adapter: None,
+            theme: default_theme(),
+            autosave: default_autosave(),
+            autosave_delay_ms: default_autosave_delay(),
+            inline_blame: false,
+            keybindings: crate::keybindings::KeybindingOverrides::default(),
         }
     }
 }

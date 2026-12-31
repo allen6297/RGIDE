@@ -120,6 +120,26 @@ pub fn builtin_commands() -> &'static [CommandItem] {
             keys: "Ctrl+.",
         },
         CommandItem {
+            id: "tests",
+            title: "Show Tests",
+            keys: "Ctrl+Shift+T",
+        },
+        CommandItem {
+            id: "repl",
+            title: "Open REPL",
+            keys: "Ctrl+Shift+Y",
+        },
+        CommandItem {
+            id: "diff",
+            title: "Open Diff",
+            keys: "Ctrl+Shift+D",
+        },
+        CommandItem {
+            id: "blame",
+            title: "Toggle Inline Blame",
+            keys: "Ctrl+Alt+B",
+        },
+        CommandItem {
             id: "toggle-explorer",
             title: "Toggle Explorer",
             keys: "Ctrl+B",

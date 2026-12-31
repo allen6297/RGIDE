@@ -67,7 +67,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 actions!(
     rgide,
@@ -105,7 +105,11 @@ actions!(
         ShowProblems,
         GoToDefinition,
         RenameSymbol,
-        QuickFix
+        QuickFix,
+        ShowTests,
+        OpenRepl,
+        OpenDiff,
+        ToggleBlame
     ]
 );
 
@@ -122,6 +126,8 @@ enum BottomTab {
     Problems,
     References,
     Search,
+    Tests,
+    Repl,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -231,7 +237,7 @@ impl LineDecorationProvider for ModTint {
         let map = self.colors.borrow();
         rows.filter_map(|row| {
             let hex = map.get(&row)?;
-            Some(LineDecoration::new(row).with_background(rgb(*hex).opacity(0.16).into()))
+            Some(LineDecoration::new(row).with_background(rgb(*hex).opacity(0.22).into()))
         })
         .collect()
     }
@@ -327,6 +333,23 @@ pub struct RgideApp {
     problems: Vec<(PathBuf, Vec<Problem>)>,
     problem_scan_running: bool,
     quick_fix_lines: HashMap<PathBuf, Vec<usize>>,
+    discovered_tests: Vec<crate::testrun::DiscoveredTest>,
+    test_report: Option<crate::testrun::TestReport>,
+    test_status: String,
+    test_supported: bool,
+    repl_session: Option<crate::repl::ReplSession>,
+    repl_output: String,
+    repl_history: Vec<String>,
+    repl_history_ix: Option<usize>,
+    repl_supported: bool,
+    diff_state: Option<Entity<gpui_component::diff::DiffState>>,
+    diff_title: String,
+    diff_inline: bool,
+    blame_text: String,
+    recording_binding: Option<String>,
+    autosave_gen: u64,
+    session_ready: bool,
+    session_saved_at: Instant,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -451,6 +474,23 @@ impl RgideApp {
             problems: Vec::new(),
             problem_scan_running: false,
             quick_fix_lines: HashMap::new(),
+            discovered_tests: Vec::new(),
+            test_report: None,
+            test_status: String::new(),
+            test_supported: false,
+            repl_session: None,
+            repl_output: String::new(),
+            repl_history: Vec::new(),
+            repl_history_ix: None,
+            repl_supported: false,
+            diff_state: None,
+            diff_title: String::new(),
+            diff_inline: false,
+            blame_text: String::new(),
+            recording_binding: None,
+            autosave_gen: 0,
+            session_ready: false,
+            session_saved_at: Instant::now(),
             _subscriptions: Vec::new(),
         };
 
@@ -554,6 +594,7 @@ impl RgideApp {
 
         app.refresh_compiler_status();
         app.refresh_compiler_version();
+        app.refresh_compiler_features();
         app.reload_extensions(cx);
         if let Some(folder) = launch.folder.clone() {
             app.open_folder_path(folder, window, cx);
@@ -748,6 +789,8 @@ impl RgideApp {
         self.refresh_git(cx);
         self.reload_project_views();
         self.restore_layout(window, cx);
+        self.restore_session(window, cx);
+        self.discovered_tests = crate::testrun::discover(&folder);
         cx.notify();
     }
 
@@ -810,6 +853,9 @@ impl RgideApp {
     }
 
     fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.autosave == "focus" {
+            self.save_all_quiet(cx);
+        }
         let path = absolutize(path);
         let (text, line_ending) = match read_normalized(&path) {
             Ok(loaded) => loaded,
@@ -928,6 +974,8 @@ impl RgideApp {
                     this.breakpoints.follow_edit(&path, &previous, &value);
                     let _ = this.breakpoints.save();
                 }
+                this.schedule_autosave(cx);
+                this.refresh_blame(cx);
                 if let Some(lsp) = &this.lsp
                     && file_tree::is_rosegold_file(&path)
                 {
@@ -2334,6 +2382,10 @@ impl RgideApp {
             "definition" => self.go_to_definition_at_cursor(window, cx),
             "rename" => self.rename_symbol(window, cx),
             "quick-fix" => self.quick_fix(window, cx),
+            "tests" => self.show_tests(cx),
+            "repl" => self.show_repl(cx),
+            "diff" => self.open_active_diff(cx),
+            "blame" => self.toggle_blame(cx),
             "toggle-explorer" => self.toggle_explorer(cx),
             "toggle-output" => self.toggle_output(cx),
             "interpreter" => self.set_backend(Backend::Interpreter, cx),
@@ -3580,6 +3632,10 @@ fn status_color(status: FileStatus) -> Hsla {
 impl Render for RgideApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.poll_background(window, cx);
+        if self.session_ready && self.session_saved_at.elapsed() >= Duration::from_secs(1) {
+            self.save_session(cx);
+            self.session_saved_at = Instant::now();
+        }
         let gutters = self.pane_gutters.borrow();
         let gutter_pending = self.layout.panes().iter().any(|pane| {
             gutters
@@ -3712,8 +3768,29 @@ impl Render for RgideApp {
                 cx.listener(|this, _: &RenameSymbol, window, cx| this.rename_symbol(window, cx)),
             )
             .on_action(cx.listener(|this, _: &QuickFix, window, cx| this.quick_fix(window, cx)))
-            .on_action(|_: &Quit, _, cx| cx.quit())
+            .on_action(cx.listener(|this, _: &ShowTests, _, cx| this.show_tests(cx)))
+            .on_action(cx.listener(|this, _: &OpenRepl, _, cx| this.show_repl(cx)))
+            .on_action(cx.listener(|this, _: &OpenDiff, _, cx| this.open_active_diff(cx)))
+            .on_action(cx.listener(|this, _: &ToggleBlame, _, cx| this.toggle_blame(cx)))
+            .on_action(cx.listener(|this, _: &Quit, _, cx| {
+                this.save_session(cx);
+                cx.quit();
+            }))
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.handle_rebind_key(event, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
+                if this.bottom_tab == BottomTab::Repl && event.keystroke.key == "enter" {
+                    this.submit_repl(window, cx);
+                }
+                if event.keystroke.key == "up" && this.bottom_tab == BottomTab::Repl {
+                    if let Some(last) = this.repl_history.last().cloned() {
+                        this.repl_input.update(cx, |input, cx| {
+                            input.set_value(last, window, cx);
+                        });
+                    }
+                }
                 this.handle_shortcut(event, window, cx);
             }))
             .on_drag_move(
@@ -3802,6 +3879,9 @@ impl Render for RgideApp {
                                     .on_click(cx.listener(|this, _, _, cx| this.show_problems(cx))),
                             )
                             .child(div().text_xs().child(branch))
+                            .when(!self.blame_text.is_empty(), |this| {
+                                this.child(div().text_xs().child(self.blame_text.clone()))
+                            })
                             .child(div().text_xs().child(self.cursor_label(cx))),
                     ),
             )
@@ -4198,6 +4278,88 @@ impl RgideApp {
             )
             .child(div().text_xs().child(self.search_status.clone()))
             .child(results)
+    }
+
+    fn test_mark_for(&self, path: &Path, line: usize) -> Option<&'static str> {
+        let report = self.test_report.as_ref()?;
+        crate::testrun::marks_for_file(report, path)
+            .into_iter()
+            .find(|(mark_line, _)| *mark_line == line)
+            .map(|(_, mark)| match mark {
+                crate::testrun::TestMark::Passed => "✓",
+                crate::testrun::TestMark::Failed => "✗",
+            })
+    }
+
+    fn line_has_git_mark(&self, path: &Path, line: usize) -> bool {
+        let RepoState::Ready { root, .. } = &self.git else {
+            return false;
+        };
+        let Some(rel) = git::relative_key(root, path) else {
+            return false;
+        };
+        let Some(ix) = self.tab_index(path) else {
+            return false;
+        };
+        let text = &self.workspace.tabs[ix].current_text;
+        git::gutter_marks_for_file(root, &rel, text)
+            .iter()
+            .any(|(mark_line, _)| *mark_line == line)
+    }
+
+    fn render_keybindings(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut list = v_flex().gap_1();
+        for (ix, item) in crate::keybindings::commands().iter().enumerate() {
+            let id = item.id.to_string();
+            let reset_id = item.id.to_string();
+            let chord = self.settings.keybindings.chord_for(item.id);
+            let recording = self.recording_binding.as_deref() == Some(item.id);
+            list = list.child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(div().w(px(180.)).text_sm().child(item.title))
+                    .child(
+                        Button::new(("rebind", ix))
+                            .ghost()
+                            .cursor_pointer()
+                            .small()
+                            .label(if recording {
+                                "Press keys".to_string()
+                            } else {
+                                chord
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.begin_rebind(id.clone(), cx);
+                            })),
+                    )
+                    .child(
+                        Button::new(("reset-bind", ix))
+                            .ghost()
+                            .cursor_pointer()
+                            .small()
+                            .label("Reset")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.keybindings.reset(&reset_id);
+                                this.persist_settings();
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+        list.child(
+            Button::new("reset-all-binds")
+                .ghost()
+                .cursor_pointer()
+                .small()
+                .label("Reset all")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.settings.keybindings.reset_all();
+                    this.persist_settings();
+                    cx.notify();
+                })),
+        )
+        .into_any_element()
     }
 
     fn cursor_label(&self, cx: &App) -> String {
@@ -5047,7 +5209,10 @@ impl RgideApp {
             )
     }
 
-    fn render_center(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_center(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.diff_state.is_some() {
+            return self.render_diff(cx);
+        }
         if self.settings_active || self.graph_active {
             return v_flex()
                 .size_full()
@@ -5697,13 +5862,18 @@ impl RgideApp {
                 "!"
             } else if severity.is_some() {
                 "▲"
+            } else if let Some(test_mark) = self.test_mark_for(&path, line) {
+                test_mark
             } else {
                 ""
             };
+            let git_changed = self.line_has_git_mark(&path, line);
             let color = if is_main {
                 rgb(0x22c55e)
-            } else if is_break || mark == "!" {
+            } else if is_break || mark == "!" || mark == "✗" {
                 rgb(0xef4444)
+            } else if mark == "✓" {
+                rgb(0x22c55e)
             } else {
                 rgb(0xf59e0b)
             };
@@ -5744,6 +5914,8 @@ impl RgideApp {
                                 this.run_active(cx);
                             } else if has_fix {
                                 this.quick_fix_line(line, window, cx);
+                            } else if git_changed {
+                                this.open_active_diff(cx);
                             } else {
                                 this.toggle_breakpoint_line(line, cx);
                             }
@@ -5825,6 +5997,22 @@ impl RgideApp {
                             .small()
                             .label("Search")
                             .on_click(cx.listener(|this, _, _, cx| this.show_search(cx))),
+                    )
+                    .child(
+                        Button::new("tab-tests")
+                            .ghost()
+                            .cursor_pointer()
+                            .small()
+                            .label("Tests")
+                            .on_click(cx.listener(|this, _, _, cx| this.show_tests(cx))),
+                    )
+                    .child(
+                        Button::new("tab-repl")
+                            .ghost()
+                            .cursor_pointer()
+                            .small()
+                            .label("REPL")
+                            .on_click(cx.listener(|this, _, _, cx| this.show_repl(cx))),
                     ),
             )
             .child(match self.bottom_tab {
@@ -5833,6 +6021,8 @@ impl RgideApp {
                 BottomTab::Problems => self.render_problems(cx).into_any_element(),
                 BottomTab::References => self.render_references(cx).into_any_element(),
                 BottomTab::Search => self.render_search(cx).into_any_element(),
+                BottomTab::Tests => self.render_tests(cx).into_any_element(),
+                BottomTab::Repl => self.render_repl(cx).into_any_element(),
             })
     }
 
@@ -6183,7 +6373,17 @@ impl RgideApp {
                     body = body.child(
                         h_flex()
                             .gap_2()
-                            .child(div().text_sm().child(format!("{mark}  {path}")))
+                            .child(
+                                div()
+                                    .id(("git-diff", ix))
+                                    .text_sm()
+                                    .cursor_pointer()
+                                    .child(format!("{mark}  {path}"))
+                                    .on_click(cx.listener({
+                                        let rel = path.clone();
+                                        move |this, _, _, cx| this.open_diff_for(&rel, cx)
+                                    })),
+                            )
                             .child(
                                 Button::new(("stage", ix))
                                     .ghost()
@@ -6224,6 +6424,644 @@ impl RgideApp {
                     .into_any_element()
             }
         }
+    }
+
+    fn refresh_compiler_features(&mut self) {
+        if let CompilerLookup::Found(found) = &self.compiler {
+            self.test_supported = crate::testrun::json_supported(&found.path);
+            self.repl_supported = crate::repl::repl_supported(&found.path);
+        } else {
+            self.test_supported = false;
+            self.repl_supported = false;
+        }
+    }
+
+    fn show_tests(&mut self, cx: &mut Context<Self>) {
+        self.show_output = true;
+        self.bottom_tab = BottomTab::Tests;
+        if let Some(root) = self.workspace.root.clone() {
+            self.discovered_tests = crate::testrun::discover(&root);
+        }
+        if !self.test_supported {
+            self.test_status = "This compiler does not support `rosegold test --json`.".into();
+        }
+        cx.notify();
+    }
+
+    fn run_tests(
+        &mut self,
+        target: Option<PathBuf>,
+        filter: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root) = self.workspace.root.clone() else {
+            self.test_status = "Open a folder to run tests.".into();
+            cx.notify();
+            return;
+        };
+        let CompilerLookup::Found(found) = self.compiler.clone() else {
+            self.test_status = "Compiler missing.".into();
+            cx.notify();
+            return;
+        };
+        if !self.test_supported {
+            self.test_status = "This compiler does not support `rosegold test --json`.".into();
+            cx.notify();
+            return;
+        }
+        self.test_status = "Running tests…".into();
+        self.show_output = true;
+        self.bottom_tab = BottomTab::Tests;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn({
+                    let compiler = found.path.clone();
+                    async move {
+                        crate::testrun::run(&compiler, &root, target.as_deref(), filter.as_deref())
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(report) => {
+                        this.test_status =
+                            format!("{} passed, {} failed", report.passed, report.failed);
+                        this.test_report = Some(report);
+                    }
+                    Err(err) => this.test_status = err,
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn show_repl(&mut self, cx: &mut Context<Self>) {
+        self.show_output = true;
+        self.bottom_tab = BottomTab::Repl;
+        if !self.repl_supported {
+            self.repl_output = "This compiler does not provide `rosegold repl`.".into();
+            cx.notify();
+            return;
+        }
+        if self.repl_session.is_none() {
+            self.start_repl(cx);
+        }
+        cx.notify();
+    }
+
+    fn start_repl(&mut self, cx: &mut Context<Self>) {
+        let CompilerLookup::Found(found) = self.compiler.clone() else {
+            self.repl_output = "Compiler missing.".into();
+            return;
+        };
+        match crate::repl::ReplSession::start(&found.path, self.workspace.root.as_deref()) {
+            Ok(session) => {
+                self.repl_session = Some(session);
+                self.repl_output.push_str("RoseGold REPL\n");
+            }
+            Err(err) => self.repl_output = err,
+        }
+        self.poll_repl(cx);
+    }
+
+    fn poll_repl(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(40))
+                    .await;
+                let keep = this
+                    .update(cx, |this, cx| {
+                        let Some(session) = this.repl_session.as_ref() else {
+                            return false;
+                        };
+                        let mut changed = false;
+                        while let Ok(line) = session.lines.try_recv() {
+                            this.repl_output.push_str(&line);
+                            this.repl_output.push('\n');
+                            changed = true;
+                        }
+                        if changed {
+                            cx.notify();
+                        }
+                        this.bottom_tab == BottomTab::Repl
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn submit_repl(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.repl_input.read(cx).value().to_string();
+        if text.trim().is_empty() {
+            return;
+        }
+        if !crate::repl::input_complete(&text) {
+            self.repl_output.push_str("…\n");
+            cx.notify();
+            return;
+        }
+        if self.repl_session.is_none() {
+            self.start_repl(cx);
+        }
+        self.repl_output.push_str(&format!("> {text}\n"));
+        if let Some(session) = self.repl_session.as_mut() {
+            if let Err(err) = session.send(&text) {
+                self.repl_output.push_str(&err);
+                self.repl_output.push('\n');
+            }
+        }
+        self.repl_history.push(text);
+        self.repl_history_ix = None;
+        self.repl_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+        });
+        cx.notify();
+    }
+
+    fn clear_repl(&mut self, cx: &mut Context<Self>) {
+        self.repl_output.clear();
+        cx.notify();
+    }
+
+    fn open_diff_for(&mut self, rel: &str, cx: &mut Context<Self>) {
+        let Some(root) = self.git_root() else {
+            self.status = "Open a git repository to view a diff.".into();
+            cx.notify();
+            return;
+        };
+        match crate::gitdiff::working_tree_patch(&root, rel) {
+            Ok(patch) if patch.trim().is_empty() => {
+                self.status = format!("No working-tree changes in {rel}");
+                self.diff_state = None;
+            }
+            Ok(patch) => match gpui_component::diff::DiffFile::parse(&patch) {
+                Ok(files) => {
+                    let mode = if self.diff_inline {
+                        gpui_component::diff::DiffMode::Unified
+                    } else {
+                        gpui_component::diff::DiffMode::Split
+                    };
+                    let state = cx
+                        .new(|cx| gpui_component::diff::DiffState::new(files, cx).with_mode(mode));
+                    self.diff_state = Some(state);
+                    self.diff_title = rel.to_string();
+                    self.settings_active = false;
+                }
+                Err(err) => self.status = format!("Could not parse diff: {err}"),
+            },
+            Err(err) => self.status = err,
+        }
+        cx.notify();
+    }
+
+    fn git_root(&self) -> Option<PathBuf> {
+        match &self.git {
+            git::RepoState::Ready { root, .. } => Some(root.clone()),
+            _ => None,
+        }
+    }
+
+    fn open_active_diff(&mut self, cx: &mut Context<Self>) {
+        let Some(tab) = self.workspace.active_tab() else {
+            return;
+        };
+        let Some(root) = self.git_root() else {
+            self.status = "Not a git repository.".into();
+            cx.notify();
+            return;
+        };
+        let Some(rel) = crate::gitdiff::repo_relative(&root, &tab.path) else {
+            return;
+        };
+        self.open_diff_for(&rel, cx);
+    }
+
+    fn toggle_blame(&mut self, cx: &mut Context<Self>) {
+        self.settings.inline_blame = !self.settings.inline_blame;
+        self.persist_settings();
+        self.refresh_blame(cx);
+        cx.notify();
+    }
+
+    fn refresh_blame(&mut self, cx: &mut Context<Self>) {
+        if !self.settings.inline_blame {
+            self.blame_text.clear();
+            return;
+        }
+        let Some(tab) = self.workspace.active_tab() else {
+            self.blame_text.clear();
+            return;
+        };
+        let Some(root) = self.git_root() else {
+            self.blame_text = "Not a git repository".into();
+            return;
+        };
+        let Some(rel) = crate::gitdiff::repo_relative(&root, &tab.path) else {
+            return;
+        };
+        let line = self
+            .active_editor()
+            .map(|editor| editor.read(cx).cursor_position().line + 1)
+            .unwrap_or(1) as usize;
+        match crate::gitdiff::blame_line(&root, &rel, line.max(1)) {
+            Ok(blame) => {
+                self.blame_text =
+                    format!("{} · {} · {}", blame.author, blame.relative, blame.summary);
+            }
+            Err(_) => self.blame_text = "No blame".into(),
+        }
+    }
+
+    fn apply_theme(&self, cx: &mut App) {
+        let mode = if self.settings.theme == "light" {
+            gpui_component::ThemeMode::Light
+        } else {
+            gpui_component::ThemeMode::Dark
+        };
+        gpui_component::Theme::change(mode, None, cx);
+    }
+
+    fn set_theme(&mut self, theme: &str, cx: &mut Context<Self>) {
+        self.settings.theme = theme.to_string();
+        self.persist_settings();
+        self.apply_theme(cx);
+        cx.notify();
+    }
+
+    fn set_autosave(&mut self, mode: &str, cx: &mut Context<Self>) {
+        self.settings.autosave = mode.to_string();
+        self.persist_settings();
+        cx.notify();
+    }
+
+    fn schedule_autosave(&mut self, cx: &mut Context<Self>) {
+        if self.settings.autosave != "delay" {
+            return;
+        }
+        self.autosave_gen = self.autosave_gen.wrapping_add(1);
+        let generation = self.autosave_gen;
+        let delay = self.settings.autosave_delay_ms.max(200);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(delay))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.autosave_gen == generation {
+                    this.save_all_quiet(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn save_all_quiet(&mut self, cx: &mut Context<Self>) {
+        for ix in 0..self.workspace.tabs.len() {
+            if self.workspace.tabs[ix].dirty() {
+                let _ = self.save_index(ix, cx);
+            }
+        }
+        self.save_session(cx);
+    }
+
+    fn save_session(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.workspace.root.clone() else {
+            return;
+        };
+        let mut session = crate::session::Session {
+            show_explorer: self.show_explorer,
+            show_output: self.show_output,
+            explorer_width: self.explorer_width as u32,
+            output_height: self.output_height as u32,
+            activity: self.activity.id().to_string(),
+            bottom_tab: match self.bottom_tab {
+                BottomTab::Terminal => "terminal",
+                BottomTab::Debug => "debug",
+                BottomTab::Problems => "problems",
+                BottomTab::References => "references",
+                BottomTab::Search => "search",
+                BottomTab::Tests => "tests",
+                BottomTab::Repl => "repl",
+            }
+            .into(),
+            cursors: HashMap::new(),
+            breakpoints: self.breakpoints.clone(),
+        };
+        for (ix, tab) in self.workspace.tabs.iter().enumerate() {
+            if let Some(editor) = self.editors.get(ix) {
+                let state = editor.read(cx);
+                let pos = state.cursor_position();
+                let scroll = state.scroll_offset();
+                session.cursors.insert(
+                    crate::session::path_key(&tab.path),
+                    crate::session::CursorPos {
+                        line: pos.line,
+                        character: pos.character,
+                        scroll_x: f32::from(scroll.x),
+                        scroll_y: f32::from(scroll.y),
+                    },
+                );
+            }
+        }
+        let _ = session.save(&root);
+        self.save_layout();
+    }
+
+    fn restore_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.workspace.root.clone() else {
+            return;
+        };
+        let session = crate::session::Session::load(&root);
+        if crate::session::session_path(&root).is_file() {
+            self.show_explorer = session.show_explorer;
+            self.show_output = session.show_output;
+            if session.explorer_width > 0 {
+                self.explorer_width = session.explorer_width as f32;
+            }
+            if session.output_height > 0 {
+                self.output_height = session.output_height as f32;
+            }
+            self.activity = match session.activity.as_str() {
+                "source-control" => ActivityView::SourceControl,
+                "debug" => ActivityView::Debug,
+                "outline" => ActivityView::Outline,
+                "extensions" => ActivityView::Extensions,
+                "settings" => ActivityView::Settings,
+                _ => ActivityView::Explorer,
+            };
+            self.bottom_tab = match session.bottom_tab.as_str() {
+                "debug" => BottomTab::Debug,
+                "problems" => BottomTab::Problems,
+                "references" => BottomTab::References,
+                "search" => BottomTab::Search,
+                "tests" => BottomTab::Tests,
+                "repl" => BottomTab::Repl,
+                _ => BottomTab::Terminal,
+            };
+            self.breakpoints = session.breakpoints;
+        }
+        for (ix, tab) in self.workspace.tabs.iter().enumerate() {
+            let Some(cursor) = session.cursors.get(&crate::session::path_key(&tab.path)) else {
+                continue;
+            };
+            if let Some(editor) = self.editors.get(ix).cloned() {
+                editor.update(cx, |state, cx| {
+                    state.set_cursor_position(
+                        Position::new(cursor.line, cursor.character),
+                        window,
+                        cx,
+                    );
+                    state.set_scroll_offset(
+                        gpui::point(px(cursor.scroll_x), px(cursor.scroll_y)),
+                        cx,
+                    );
+                });
+            }
+        }
+        self.session_ready = true;
+    }
+
+    fn begin_rebind(&mut self, id: String, cx: &mut Context<Self>) {
+        self.recording_binding = Some(id);
+        self.status = "Press the new shortcut. Escape cancels.".into();
+        cx.notify();
+    }
+
+    fn handle_rebind_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+        let Some(id) = self.recording_binding.clone() else {
+            return false;
+        };
+        if event.keystroke.key == "escape" {
+            self.recording_binding = None;
+            self.status = "Rebind cancelled".into();
+            cx.notify();
+            return true;
+        }
+        let mods = event.keystroke.modifiers;
+        let Some(chord) = crate::keybindings::chord_from_key(
+            &event.keystroke.key,
+            mods.control,
+            mods.alt,
+            mods.shift,
+            mods.platform,
+        ) else {
+            return true;
+        };
+        if let Some(other) = self.settings.keybindings.conflict(&id, &chord) {
+            self.status = format!("{chord} is already bound to {other}");
+            cx.notify();
+            return true;
+        }
+        self.settings.keybindings.set(&id, &chord);
+        self.persist_settings();
+        bind_keybinding_overrides(cx, &self.settings.keybindings);
+        self.recording_binding = None;
+        self.status = format!("Bound {id} to {chord}");
+        cx.notify();
+        true
+    }
+
+    fn render_tests(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut list = v_flex().id("test-tree").flex_1().overflow_y_scroll().px_2();
+        let mut current = PathBuf::new();
+        for (ix, test) in self.discovered_tests.iter().enumerate() {
+            if test.file != current {
+                current = test.file.clone();
+                let file = test.file.clone();
+                list = list.child(
+                    h_flex()
+                        .gap_2()
+                        .child(div().text_sm().child(test.file.display().to_string()))
+                        .child(
+                            Button::new(("run-file", ix))
+                                .ghost()
+                                .cursor_pointer()
+                                .small()
+                                .label("Run file")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.run_tests(Some(file.clone()), None, cx);
+                                })),
+                        ),
+                );
+            }
+            let mark = self
+                .test_report
+                .as_ref()
+                .and_then(|report| report.tests.iter().find(|case| case.name == test.name));
+            let label = match mark {
+                Some(case) if case.ok => format!("✓ {}", test.name),
+                Some(case) => format!("✗ {} — {}", test.name, case.message),
+                None => format!("  {}", test.name),
+            };
+            let file = test.file.clone();
+            let line = test.line.saturating_sub(1) as u32;
+            let name = test.name.clone();
+            list = list.child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id(("test-jump", ix))
+                            .flex_1()
+                            .text_xs()
+                            .cursor_pointer()
+                            .child(label)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.jump_to_test(file.clone(), line, window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new(("run-one", ix))
+                            .ghost()
+                            .cursor_pointer()
+                            .small()
+                            .label("Run")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.run_tests(None, Some(name.clone()), cx);
+                            })),
+                    ),
+            );
+        }
+        v_flex()
+            .flex_1()
+            .child(
+                h_flex()
+                    .gap_1()
+                    .px_2()
+                    .child(
+                        Button::new("run-all-tests")
+                            .primary()
+                            .small()
+                            .label("Run all")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.run_tests(None, None, cx);
+                            })),
+                    )
+                    .child(div().text_xs().child(self.test_status.clone())),
+            )
+            .child(list)
+    }
+
+    fn jump_to_test(
+        &mut self,
+        path: PathBuf,
+        line: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_path(path, window, cx);
+        if let Some(editor) = self.active_editor() {
+            editor.update(cx, |state, cx| {
+                state.set_cursor_position(Position::new(line, 0), window, cx);
+            });
+        }
+    }
+
+    fn render_repl(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex()
+            .flex_1()
+            .child(
+                div()
+                    .id("repl-output")
+                    .flex_1()
+                    .px_2()
+                    .overflow_y_scroll()
+                    .child(self.repl_output.clone()),
+            )
+            .child(
+                h_flex()
+                    .gap_1()
+                    .px_2()
+                    .py_1()
+                    .child(div().flex_1().child(Input::new(&self.repl_input).small()))
+                    .child(
+                        Button::new("repl-run")
+                            .primary()
+                            .small()
+                            .label("Run")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.submit_repl(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("repl-clear")
+                            .ghost()
+                            .cursor_pointer()
+                            .small()
+                            .label("Clear")
+                            .on_click(cx.listener(|this, _, _, cx| this.clear_repl(cx))),
+                    ),
+            )
+    }
+
+    fn render_diff(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(state) = self.diff_state.clone() else {
+            return div().into_any_element();
+        };
+        v_flex()
+            .size_full()
+            .child(
+                h_flex()
+                    .gap_1()
+                    .px_2()
+                    .py_1()
+                    .child(div().flex_1().text_sm().child(self.diff_title.clone()))
+                    .child(
+                        Button::new("diff-split")
+                            .ghost()
+                            .cursor_pointer()
+                            .small()
+                            .label("Side by side")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.diff_inline = false;
+                                if let Some(state) = this.diff_state.clone() {
+                                    state.update(cx, |state, cx| {
+                                        state.set_mode(gpui_component::diff::DiffMode::Split, cx);
+                                    });
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("diff-inline")
+                            .ghost()
+                            .cursor_pointer()
+                            .small()
+                            .label("Inline")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.diff_inline = true;
+                                if let Some(state) = this.diff_state.clone() {
+                                    state.update(cx, |state, cx| {
+                                        state.set_mode(gpui_component::diff::DiffMode::Unified, cx);
+                                    });
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("diff-close")
+                            .ghost()
+                            .cursor_pointer()
+                            .small()
+                            .label("Close")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.diff_state = None;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .child(gpui_component::diff::Diff::new(&state).h_full()),
+            )
+            .into_any_element()
     }
 
     fn render_settings_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -6325,6 +7163,7 @@ impl RgideApp {
             colors = colors.child(row);
         }
 
+        let keybindings = self.render_keybindings(cx);
         div()
             .id("settings-tab")
             .size_full()
@@ -6408,6 +7247,81 @@ impl RgideApp {
                         cx,
                     ))
                     .child(settings_section(
+                        "Appearance",
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("theme-dark")
+                                    .ghost()
+                                    .cursor_pointer()
+                                    .small()
+                                    .label("Dark")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_theme("dark", cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("theme-light")
+                                    .ghost()
+                                    .cursor_pointer()
+                                    .small()
+                                    .label("Light")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_theme("light", cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("toggle-blame")
+                                    .ghost()
+                                    .cursor_pointer()
+                                    .small()
+                                    .label(if self.settings.inline_blame {
+                                        "Blame on"
+                                    } else {
+                                        "Blame off"
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| this.toggle_blame(cx))),
+                            ),
+                        cx,
+                    ))
+                    .child(settings_section(
+                        "Auto-save",
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("autosave-off")
+                                    .ghost()
+                                    .cursor_pointer()
+                                    .small()
+                                    .label("Off")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_autosave("off", cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("autosave-delay")
+                                    .ghost()
+                                    .cursor_pointer()
+                                    .small()
+                                    .label("After delay")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_autosave("delay", cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("autosave-focus")
+                                    .ghost()
+                                    .cursor_pointer()
+                                    .small()
+                                    .label("On focus change")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_autosave("focus", cx);
+                                    })),
+                            ),
+                        cx,
+                    ))
+                    .child(settings_section("Keybindings", keybindings, cx))
+                    .child(settings_section(
                         "Extensions",
                         h_flex().child(
                             Button::new("settings-extensions")
@@ -6480,6 +7394,51 @@ fn collect_files(root: &Path, dir: &Path, ignore: &Ignore, out: &mut Vec<PathBuf
             collect_files(root, &path, ignore, out);
         } else {
             out.push(path);
+        }
+    }
+}
+
+/// Bind user keybinding overrides on top of the defaults.
+pub fn bind_keybinding_overrides(
+    cx: &mut App,
+    overrides: &crate::keybindings::KeybindingOverrides,
+) {
+    for item in crate::keybindings::commands() {
+        let chord = overrides.chord_for(item.id);
+        if chord == item.default {
+            continue;
+        }
+        let action: Box<dyn gpui::Action> = match item.id {
+            "open-folder" => Box::new(OpenFolder),
+            "open-file" => Box::new(OpenFile),
+            "new-file" => Box::new(NewFile),
+            "save" => Box::new(Save),
+            "save-all" => Box::new(SaveAll),
+            "format" => Box::new(Format),
+            "run" => Box::new(Run),
+            "debug" => Box::new(Debug),
+            "stop" => Box::new(Stop),
+            "toggle-breakpoint" => Box::new(ToggleBreakpoint),
+            "settings" => Box::new(OpenSettings),
+            "split-right" => Box::new(SplitRight),
+            "split-down" => Box::new(SplitDown),
+            "toggle-explorer" => Box::new(ToggleExplorer),
+            "toggle-output" => Box::new(ToggleOutput),
+            "quick-open" => Box::new(QuickOpen),
+            "search" => Box::new(ProjectSearch),
+            "problems" => Box::new(ShowProblems),
+            "references" => Box::new(FindReferences),
+            "definition" => Box::new(GoToDefinition),
+            "rename" => Box::new(RenameSymbol),
+            "quick-fix" => Box::new(QuickFix),
+            "tests" => Box::new(ShowTests),
+            "repl" => Box::new(OpenRepl),
+            "diff" => Box::new(OpenDiff),
+            "blame" => Box::new(ToggleBlame),
+            _ => continue,
+        };
+        if let Ok(binding) = KeyBinding::load(&chord, action, None, false, None, cx) {
+            cx.bind_keys([binding]);
         }
     }
 }
