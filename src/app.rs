@@ -504,7 +504,9 @@ impl RgideApp {
         match LspClient::start(&found.path, self.workspace.root.as_deref()) {
             Ok(client) => {
                 for tab in &self.workspace.tabs {
-                    let _ = client.sync_document(&tab.path, &tab.current_text);
+                    if file_tree::is_rosegold_file(&tab.path) {
+                        let _ = client.sync_document(&tab.path, &tab.current_text);
+                    }
                 }
                 self.lsp = Some(client);
                 self.attach_lsp_providers(cx);
@@ -690,6 +692,7 @@ impl RgideApp {
         self.save_layout();
         if let Some(lsp) = &self.lsp
             && let Some(tab) = self.workspace.tabs.get(ix)
+            && file_tree::is_rosegold_file(&tab.path)
         {
             let _ = lsp.sync_document(&tab.path, &tab.current_text);
         }
@@ -771,7 +774,9 @@ impl RgideApp {
                     this.breakpoints.follow_edit(&path, &previous, &value);
                     let _ = this.breakpoints.save();
                 }
-                if let Some(lsp) = &this.lsp {
+                if let Some(lsp) = &this.lsp
+                    && file_tree::is_rosegold_file(&path)
+                {
                     let _ = lsp.sync_document(&path, &value);
                 }
                 this.refresh_chrome(ix, cx);
@@ -898,7 +903,8 @@ impl RgideApp {
                 .background_spawn({
                     let path = path.clone();
                     async move {
-                        if let Some(lsp) = lsp
+                        if file_tree::is_rosegold_file(&path)
+                            && let Some(lsp) = lsp
                             && let Ok(Some(formatted)) = lsp.format(&path, &text)
                         {
                             return Some(formatted);
@@ -1508,44 +1514,48 @@ impl RgideApp {
             }
         }
 
-        if let (Some(lsp), Some(ix), Some(editor)) = (
-            self.lsp.clone(),
-            self.workspace.active,
-            self.active_editor(),
-        ) {
+        if let Some(lsp) = self.lsp.clone() {
             if !lsp.is_alive() {
                 self.status = "Language server stopped".into();
-            } else if let Some(tab) = self.workspace.tabs.get(ix) {
-                let uri = path_to_uri(&tab.path);
-                let text = tab.current_text.clone();
-                let diagnostics = lsp.diagnostics_for(&uri);
-                editor.update(cx, |state, cx| {
-                    if let Some(set) = state.diagnostics_mut() {
-                        set.clear();
-                        set.extend(diagnostics.into_iter().map(|diag| {
-                            let (start, end) = diagnostic_char_range(&text, diag.range);
-                            let severity = match diag.severity {
-                                Some(lsp_types::DiagnosticSeverity::WARNING) => {
-                                    DiagnosticSeverity::Warning
-                                }
-                                Some(lsp_types::DiagnosticSeverity::INFORMATION) => {
-                                    DiagnosticSeverity::Info
-                                }
-                                Some(lsp_types::DiagnosticSeverity::HINT) => {
-                                    DiagnosticSeverity::Hint
-                                }
-                                _ => DiagnosticSeverity::Error,
-                            };
-                            EditorDiagnostic::new(
-                                Position::new(start.line, start.character)
-                                    ..Position::new(end.line, end.character),
-                                diag.message,
-                            )
-                            .with_severity(severity)
-                        }));
-                    }
-                    cx.notify();
-                });
+            } else {
+                for (ix, editor) in self.editors.iter().enumerate() {
+                    let Some(tab) = self.workspace.tabs.get(ix) else {
+                        continue;
+                    };
+                    let text = tab.current_text.clone();
+                    let diagnostics = if file_tree::is_rosegold_file(&tab.path) {
+                        lsp.diagnostics_for(&path_to_uri(&tab.path))
+                    } else {
+                        Vec::new()
+                    };
+                    editor.update(cx, |state, cx| {
+                        if let Some(set) = state.diagnostics_mut() {
+                            set.clear();
+                            set.extend(diagnostics.into_iter().map(|diag| {
+                                let (start, end) = diagnostic_char_range(&text, diag.range);
+                                let severity = match diag.severity {
+                                    Some(lsp_types::DiagnosticSeverity::WARNING) => {
+                                        DiagnosticSeverity::Warning
+                                    }
+                                    Some(lsp_types::DiagnosticSeverity::INFORMATION) => {
+                                        DiagnosticSeverity::Info
+                                    }
+                                    Some(lsp_types::DiagnosticSeverity::HINT) => {
+                                        DiagnosticSeverity::Hint
+                                    }
+                                    _ => DiagnosticSeverity::Error,
+                                };
+                                EditorDiagnostic::new(
+                                    Position::new(start.line, start.character)
+                                        ..Position::new(end.line, end.character),
+                                    diag.message,
+                                )
+                                .with_severity(severity)
+                            }));
+                        }
+                        cx.notify();
+                    });
+                }
             }
         }
 
@@ -1813,7 +1823,9 @@ impl RgideApp {
         let _ = self.breakpoints.save();
         if let Some(lsp) = &self.lsp {
             for tab in &self.workspace.tabs {
-                if tab.path.starts_with(&to) || tab.path == to {
+                if (tab.path.starts_with(&to) || tab.path == to)
+                    && file_tree::is_rosegold_file(&tab.path)
+                {
                     let _ = lsp.sync_document(&tab.path, &tab.current_text);
                 }
             }
@@ -4403,13 +4415,21 @@ impl RgideApp {
         let line_height = state.line_height().unwrap_or(px(0.));
         let text = tab.current_text.clone();
         let path = tab.path.clone();
-        let mains = hints::main_lines(&text);
+        let rosegold = file_tree::is_rosegold_file(&path);
+        let mains = if rosegold {
+            hints::main_lines(&text)
+        } else {
+            Vec::new()
+        };
         let breaks = self.breakpoints.lines(&path);
-        let diagnostics = self
-            .lsp
-            .as_ref()
-            .map(|lsp| lsp.diagnostics_for(&path_to_uri(&path)))
-            .unwrap_or_default();
+        let diagnostics = if rosegold {
+            self.lsp
+                .as_ref()
+                .map(|lsp| lsp.diagnostics_for(&path_to_uri(&path)))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let gutter_slot = self.pane_gutter(pane_id);
         let gutter_top = gutter_slot
             .borrow()

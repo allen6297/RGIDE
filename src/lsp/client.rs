@@ -2,8 +2,9 @@
 
 use super::framing::{read_message, write_message};
 use crate::compiler::lsp_command;
+use crate::file_tree::is_rosegold_file;
 use crate::pos::{offset_to_position, position_to_offset};
-use crate::uri::path_to_uri;
+use crate::uri::{path_to_uri, uri_to_path};
 use lsp_types::{
     CompletionItem, CompletionItemKind, Diagnostic, DiagnosticSeverity, Hover, HoverContents,
     LocationLink, MarkedString, Position, Range, Uri,
@@ -92,7 +93,27 @@ impl LspClient {
         }
     }
 
+    /// RoseGold LSP is only for `.rg` files.
+    pub fn accepts(path: &Path) -> bool {
+        is_rosegold_file(path)
+    }
+
+    pub fn document_open(&self, path: &Path) -> bool {
+        let uri = path_to_uri(path);
+        self.inner
+            .open_docs
+            .lock()
+            .ok()
+            .is_some_and(|docs| docs.contains_key(&uri))
+    }
+
     pub fn diagnostics_for(&self, uri: &str) -> Vec<Diagnostic> {
+        let Some(path) = uri_to_path(uri) else {
+            return Vec::new();
+        };
+        if !Self::accepts(&path) {
+            return Vec::new();
+        }
         self.inner
             .diagnostics
             .lock()
@@ -102,6 +123,9 @@ impl LspClient {
     }
 
     pub fn sync_document(&self, path: &Path, text: &str) -> Result<(), String> {
+        if !Self::accepts(path) {
+            return Ok(());
+        }
         let uri = path_to_uri(path);
         let mut docs = self
             .inner
@@ -137,6 +161,9 @@ impl LspClient {
     }
 
     pub fn close_document(&self, path: &Path) {
+        if !Self::accepts(path) {
+            return;
+        }
         let uri = path_to_uri(path);
         if let Ok(mut docs) = self.inner.open_docs.lock() {
             docs.remove(&uri);
@@ -538,6 +565,51 @@ mod tests {
         assert!(saw_error, "invalid source should publish diagnostics");
         client.shutdown();
         assert!(!client.is_alive());
+    }
+
+    #[test]
+    fn language_server_accepts_only_rg_paths() {
+        for name in [
+            "c_add.c",
+            "c_add.h",
+            "cpp_add.cpp",
+            "lib.rs",
+            "add.lua",
+            "guide.md",
+            "page.html",
+            "inbox.note",
+        ] {
+            assert!(!LspClient::accepts(Path::new(name)), "{name}");
+        }
+        assert!(LspClient::accepts(Path::new("main.rg")));
+        assert!(LspClient::accepts(Path::new("MAIN.RG")));
+    }
+
+    #[test]
+    fn non_rg_sync_does_not_open_the_document() {
+        let Some(compiler) = compiler_path() else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("rgide-lsp-norg-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let source = dir.join("c_add.c");
+        std::fs::write(
+            &source,
+            "/* not RoseGold */\nlong long c_add() { return 0; }\n",
+        )
+        .expect("write c file");
+        let client = LspClient::start(&compiler, Some(&dir)).expect("start rosegold lsp");
+        client
+            .sync_document(&source, "/* not RoseGold */\n")
+            .expect("non-rg sync is ignored");
+        assert!(!client.document_open(&source));
+        thread::sleep(Duration::from_millis(200));
+        assert!(
+            client.diagnostics_for(&path_to_uri(&source)).is_empty(),
+            "C files must not receive RoseGold diagnostics"
+        );
+        client.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
