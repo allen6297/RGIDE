@@ -55,6 +55,19 @@ impl ExtensionCatalog {
         items
     }
 
+    pub fn commands(&self) -> Vec<(String, String)> {
+        let mut commands = Vec::new();
+        for extension in &self.extensions {
+            if !extension.enabled || extension.error.is_some() {
+                continue;
+            }
+            for command in &extension.registrations.commands {
+                commands.push((command.title.clone(), command.id.clone()));
+            }
+        }
+        commands
+    }
+
     pub fn languages(&self) -> Vec<Language> {
         let mut languages = Vec::new();
         for extension in &self.extensions {

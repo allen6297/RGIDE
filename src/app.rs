@@ -1,6 +1,7 @@
 //! RGIDE main window.
 
 use crate::breakpoints::BreakpointStore;
+use crate::commands::builtin_commands;
 use crate::compiler::{self, CompilerLookup, fmt_command};
 use crate::dap::{
     BreakpointSpec, DebugCapabilities, DebugEvent, DebugSession, LaunchConfig, StackFrame,
@@ -9,9 +10,11 @@ use crate::dap::{
 use crate::explorer::FolderExpansion;
 use crate::ext::ExtensionCatalog;
 use crate::file_tree::{self, FsNode};
+use crate::fuzzy;
 use crate::git::{self, FileStatus, GutterMark, RepoState};
 use crate::gutter::{self, RowSlot};
 use crate::hints;
+use crate::ignore::Ignore;
 use crate::languages;
 use crate::launch::Launch;
 use crate::lsp::client::{LspClient, diagnostic_char_range};
@@ -22,14 +25,17 @@ use crate::panels::{self, ActivityView};
 use crate::panes::{Axis, Layout, Node};
 use crate::pos::lsp_to_char_position;
 use crate::preview;
+use crate::problems::{self, Problem};
 use crate::run::run_cwd;
 use crate::runconfig::{self, Backend, RunConfigs};
+use crate::search::{self, SearchOptions, SearchResults};
 use crate::settings::{self, Settings};
 use crate::terminal::{TermEvent, TerminalSession};
 use crate::text::{read_normalized, write_with_ending};
 use crate::toolbar::{self, ToolbarInput};
 use crate::uri::{path_to_uri, uri_to_path};
 use crate::workspace::Workspace;
+use crate::workspace_edit;
 use gpui::PromptLevel;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -38,10 +44,10 @@ use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
 use gpui_component::highlighter::{Diagnostic as EditorDiagnostic, DiagnosticSeverity};
 use gpui_component::input::{
-    CompletionProvider, DefinitionProvider, Editor, EditorState, GutterDecoration,
-    GutterDecorationCollection, HoverProvider, InlayHintProvider, Input, InputEvent, InputHit,
-    InputHitArea, InputState, LineDecoration, LineDecorationCollection, LineDecorationProvider,
-    Position, Rope, TabSize,
+    CodeActionProvider, CompletionProvider, DefinitionProvider, Editor, EditorState,
+    GutterDecoration, GutterDecorationCollection, HoverProvider, InlayHintProvider, Input,
+    InputEvent, InputHit, InputHitArea, InputState, LineDecoration, LineDecorationCollection,
+    LineDecorationProvider, Position, RenameProvider, Rope, TabSize,
 };
 use gpui_component::list::ListItem;
 use gpui_component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
@@ -50,7 +56,10 @@ use gpui_component::switch::Switch;
 use gpui_component::tree::{TreeEvent, TreeItem, TreeState, tree};
 use gpui_component::{ActiveTheme, IconName, Root, Sizable, TitleBar, h_flex, v_flex};
 use lsp_types::InlayHint;
-use lsp_types::{CompletionContext, CompletionResponse, Hover, LocationLink, ShowDocumentParams};
+use lsp_types::{
+    CodeAction, CompletionContext, CompletionResponse, Hover, LocationLink, PrepareRenameResponse,
+    ShowDocumentParams, TextEdit,
+};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
@@ -88,7 +97,15 @@ actions!(
         SplitRight,
         SplitDown,
         TogglePreview,
-        PreviewToSide
+        PreviewToSide,
+        CommandPalette,
+        QuickOpen,
+        ProjectSearch,
+        FindReferences,
+        ShowProblems,
+        GoToDefinition,
+        RenameSymbol,
+        QuickFix
     ]
 );
 
@@ -102,6 +119,24 @@ pub struct RunExtensionCommand {
 enum BottomTab {
     Terminal,
     Debug,
+    Problems,
+    References,
+    Search,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Overlay {
+    None,
+    Palette,
+    QuickOpen,
+}
+
+#[derive(Clone)]
+struct RefHit {
+    path: PathBuf,
+    line: u32,
+    character: u32,
+    preview: String,
 }
 
 #[derive(Clone)]
@@ -268,6 +303,30 @@ pub struct RgideApp {
     graph_tab: bool,
     graph_active: bool,
     condition_prompt: Option<usize>,
+    overlay: Overlay,
+    palette_input: Entity<InputState>,
+    quick_input: Entity<InputState>,
+    palette_index: usize,
+    quick_index: usize,
+    recent_files: Vec<PathBuf>,
+    search_query: Entity<InputState>,
+    search_replace: Entity<InputState>,
+    search_include: Entity<InputState>,
+    search_exclude: Entity<InputState>,
+    search_regex: bool,
+    search_case: bool,
+    search_word: bool,
+    search_results: SearchResults,
+    search_status: String,
+    search_gen: u64,
+    search_query_text: String,
+    search_replace_text: String,
+    search_include_text: String,
+    search_exclude_text: String,
+    references: Vec<RefHit>,
+    problems: Vec<(PathBuf, Vec<Problem>)>,
+    problem_scan_running: bool,
+    quick_fix_lines: HashMap<PathBuf, Vec<usize>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -288,6 +347,15 @@ impl RgideApp {
             InputState::new(window, cx)
                 .placeholder("Path to rosegold, or leave empty to search PATH")
         });
+        let palette_input = cx.new(|cx| InputState::new(window, cx).placeholder("Type a command"));
+        let quick_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search files by name"));
+        let search_query = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
+        let search_replace = cx.new(|cx| InputState::new(window, cx).placeholder("Replace"));
+        let search_include =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Include, e.g. *.rg"));
+        let search_exclude =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Exclude, e.g. target/**"));
         let color_picker = cx.new(|cx| ColorPickerState::new(window, cx));
         let show_explorer = settings.show_explorer;
         let show_output = settings.show_output;
@@ -359,6 +427,30 @@ impl RgideApp {
             graph_tab: false,
             graph_active: false,
             condition_prompt: None,
+            overlay: Overlay::None,
+            palette_input: palette_input.clone(),
+            quick_input: quick_input.clone(),
+            palette_index: 0,
+            quick_index: 0,
+            recent_files: Vec::new(),
+            search_query: search_query.clone(),
+            search_replace: search_replace.clone(),
+            search_include: search_include.clone(),
+            search_exclude: search_exclude.clone(),
+            search_regex: false,
+            search_case: false,
+            search_word: false,
+            search_results: SearchResults::empty(),
+            search_status: String::new(),
+            search_gen: 0,
+            search_query_text: String::new(),
+            search_replace_text: String::new(),
+            search_include_text: String::new(),
+            search_exclude_text: String::new(),
+            references: Vec::new(),
+            problems: Vec::new(),
+            problem_scan_running: false,
+            quick_fix_lines: HashMap::new(),
             _subscriptions: Vec::new(),
         };
 
@@ -391,6 +483,56 @@ impl RgideApp {
             }
         });
         app._subscriptions.push(tree_sub);
+
+        let palette_sub = cx.subscribe_in(&palette_input, window, {
+            move |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    this.palette_index = 0;
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => this.confirm_palette(window, cx),
+                _ => {}
+            }
+        });
+        app._subscriptions.push(palette_sub);
+        let quick_sub = cx.subscribe_in(&quick_input, window, {
+            move |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    this.quick_index = 0;
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => this.confirm_quick_open(window, cx),
+                _ => {}
+            }
+        });
+        app._subscriptions.push(quick_sub);
+        let search_sub = cx.subscribe_in(&search_query, window, {
+            move |this, state, event: &InputEvent, _, cx| {
+                this.search_query_text = state.read(cx).text().to_string();
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.run_project_search(cx);
+                }
+            }
+        });
+        app._subscriptions.push(search_sub);
+        let replace_sub = cx.subscribe_in(&search_replace, window, {
+            move |this, state, _: &InputEvent, _, cx| {
+                this.search_replace_text = state.read(cx).text().to_string();
+            }
+        });
+        app._subscriptions.push(replace_sub);
+        let include_sub = cx.subscribe_in(&search_include, window, {
+            move |this, state, _: &InputEvent, _, cx| {
+                this.search_include_text = state.read(cx).text().to_string();
+            }
+        });
+        app._subscriptions.push(include_sub);
+        let exclude_sub = cx.subscribe_in(&search_exclude, window, {
+            move |this, state, _: &InputEvent, _, cx| {
+                this.search_exclude_text = state.read(cx).text().to_string();
+            }
+        });
+        app._subscriptions.push(exclude_sub);
 
         let compiler_sub = cx.subscribe_in(&compiler_input, window, {
             move |this, state, event: &InputEvent, _window, cx| {
@@ -510,6 +652,7 @@ impl RgideApp {
                 }
                 self.lsp = Some(client);
                 self.attach_lsp_providers(cx);
+                self.refresh_problems(cx);
             }
             Err(err) => {
                 self.status = format!("Language server failed to start: {err}");
@@ -539,17 +682,27 @@ impl RgideApp {
         let Some(lsp) = self.lsp.clone() else {
             return;
         };
+        let caps = lsp.capabilities();
         let provider = Rc::new(RoseLsp {
             client: lsp,
             path: path.clone(),
             debug: self.debug_hover.clone(),
+            view: cx.entity().downgrade(),
         });
         let view = cx.entity().downgrade();
         editor.update(cx, |state, cx| {
             let lsp_state = state.lsp_mut();
             lsp_state.completion_provider = Some(provider.clone());
             lsp_state.hover_provider = Some(provider.clone());
-            lsp_state.definition_provider = Some(provider);
+            if caps.definition {
+                lsp_state.definition_provider = Some(provider.clone());
+            }
+            if caps.rename {
+                lsp_state.rename_provider = Some(provider.clone());
+            }
+            if caps.code_action {
+                lsp_state.code_action_providers = vec![provider];
+            }
             lsp_state.show_document =
                 Some(Rc::new(move |params: &ShowDocumentParams, window, cx| {
                     let Some(target) = uri_to_path(params.uri.as_str()) else {
@@ -686,6 +839,7 @@ impl RgideApp {
         self.workspace.active = Some(ix);
         self.graph_active = false;
         self.settings_active = false;
+        self.remember_recent(path.clone());
         if let Some(tab) = self.workspace.tabs.get(ix) {
             self.layout.open_in_focused(tab.path.clone());
         }
@@ -2037,6 +2191,473 @@ impl RgideApp {
             .clone()
     }
 
+    fn remember_recent(&mut self, path: PathBuf) {
+        self.recent_files.retain(|item| item != &path);
+        self.recent_files.insert(0, path);
+        self.recent_files.truncate(30);
+    }
+
+    fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.overlay = Overlay::Palette;
+        self.palette_index = 0;
+        self.palette_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn open_quick_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.overlay = Overlay::QuickOpen;
+        self.quick_index = 0;
+        self.quick_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn close_overlay(&mut self, cx: &mut Context<Self>) {
+        self.overlay = Overlay::None;
+        cx.notify();
+    }
+
+    fn palette_matches(&self, cx: &App) -> Vec<(String, String, String)> {
+        let query = self.palette_input.read(cx).value().to_string();
+        let mut items: Vec<(String, String, String)> = builtin_commands()
+            .iter()
+            .map(|item| {
+                (
+                    item.title.to_string(),
+                    item.keys.to_string(),
+                    item.id.to_string(),
+                )
+            })
+            .collect();
+        for (title, id) in self.extensions.commands() {
+            items.push((title, String::new(), format!("ext:{id}")));
+        }
+        let ranked = fuzzy::rank(
+            &query,
+            items.iter().map(|item| (item.0.as_str(), item.clone())),
+        );
+        ranked.into_iter().map(|(_, item)| item).collect()
+    }
+
+    fn quick_matches(&self, cx: &App) -> Vec<PathBuf> {
+        let query = self.quick_input.read(cx).value().to_string();
+        let mut files = self.recent_files.clone();
+        if let Some(root) = &self.workspace.root {
+            for path in project_files(root) {
+                if !files.iter().any(|item| item == &path) {
+                    files.push(path);
+                }
+            }
+        }
+        let root = self.workspace.root.clone();
+        let recent = self.recent_files.clone();
+        let mut ranked = fuzzy::rank(
+            &query,
+            files
+                .iter()
+                .map(|path| {
+                    let label = root
+                        .as_ref()
+                        .and_then(|root| path.strip_prefix(root).ok())
+                        .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+                        .unwrap_or_else(|| path.display().to_string());
+                    (label, path.clone())
+                })
+                .collect::<Vec<_>>()
+                .iter()
+                .map(|(label, path)| (label.as_str(), path.clone())),
+        );
+        ranked.sort_by(|a, b| {
+            let a_recent = recent.iter().position(|path| path == &a.1);
+            let b_recent = recent.iter().position(|path| path == &b.1);
+            match (a_recent, b_recent) {
+                (Some(ai), Some(bi)) if query.trim().is_empty() => ai.cmp(&bi),
+                (Some(_), None) if query.trim().is_empty() => std::cmp::Ordering::Less,
+                (None, Some(_)) if query.trim().is_empty() => std::cmp::Ordering::Greater,
+                (Some(ai), Some(bi)) => b.0.cmp(&a.0).then(ai.cmp(&bi)),
+                (Some(_), None) => b.0.cmp(&a.0).then(std::cmp::Ordering::Less),
+                (None, Some(_)) => b.0.cmp(&a.0).then(std::cmp::Ordering::Greater),
+                (None, None) => b.0.cmp(&a.0),
+            }
+        });
+        ranked.into_iter().map(|(_, path)| path).take(40).collect()
+    }
+
+    fn confirm_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let items = self.palette_matches(cx);
+        let Some(item) = items.get(self.palette_index).cloned() else {
+            return;
+        };
+        self.overlay = Overlay::None;
+        self.run_command_id(&item.2, window, cx);
+    }
+
+    fn confirm_quick_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let items = self.quick_matches(cx);
+        let Some(path) = items.get(self.quick_index).cloned() else {
+            return;
+        };
+        self.overlay = Overlay::None;
+        self.open_path(path, window, cx);
+    }
+
+    fn run_command_id(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(command) = id.strip_prefix("ext:") {
+            self.run_extension_command(command, window, cx);
+            return;
+        }
+        match id {
+            "open-folder" => self.prompt_open_folder(window, cx),
+            "open-file" => self.prompt_open_file(window, cx),
+            "new-file" => self.prompt_new_file(window, cx),
+            "save" => self.save_active(cx),
+            "save-all" => self.save_all(cx),
+            "format" => self.format_active(window, cx),
+            "run" => self.run_active(cx),
+            "debug" => self.start_debug(cx),
+            "stop" => self.stop_run(cx),
+            "toggle-breakpoint" => self.toggle_breakpoint_at_cursor(cx),
+            "settings" => self.open_settings_tab(window, cx),
+            "split-right" => self.split_editor(crate::panes::Axis::Right, cx),
+            "split-down" => self.split_editor(crate::panes::Axis::Down, cx),
+            "toggle-preview" => self.toggle_preview(cx),
+            "preview-side" => self.preview_to_side(cx),
+            "quick-open" => self.open_quick_open(window, cx),
+            "search" => self.show_search(cx),
+            "problems" => self.show_problems(cx),
+            "references" => self.find_references(cx),
+            "definition" => self.go_to_definition_at_cursor(window, cx),
+            "rename" => self.rename_symbol(window, cx),
+            "quick-fix" => self.quick_fix(window, cx),
+            "toggle-explorer" => self.toggle_explorer(cx),
+            "toggle-output" => self.toggle_output(cx),
+            "interpreter" => self.set_backend(Backend::Interpreter, cx),
+            "llvm" => self.set_backend(Backend::Llvm, cx),
+            "wasm" => self.set_backend(Backend::Wasm, cx),
+            _ => {}
+        }
+    }
+
+    fn show_search(&mut self, cx: &mut Context<Self>) {
+        self.show_output = true;
+        self.bottom_tab = BottomTab::Search;
+        if self.output_height < 320.0 {
+            self.output_height = 320.0;
+        }
+        cx.notify();
+    }
+
+    fn show_problems(&mut self, cx: &mut Context<Self>) {
+        self.show_output = true;
+        self.bottom_tab = BottomTab::Problems;
+        self.refresh_problems(cx);
+        cx.notify();
+    }
+
+    fn input_value(state: &Entity<InputState>, cx: &App) -> String {
+        state.read(cx).value().to_string()
+    }
+
+    fn search_options(&self, cx: &App) -> SearchOptions {
+        SearchOptions {
+            query: Self::input_value(&self.search_query, cx),
+            regex: self.search_regex,
+            case_sensitive: self.search_case,
+            whole_word: self.search_word,
+            include: crate::ignore::split_globs(&Self::input_value(&self.search_include, cx)),
+            exclude: crate::ignore::split_globs(&Self::input_value(&self.search_exclude, cx)),
+        }
+    }
+
+    fn run_project_search(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.workspace.root.clone() else {
+            self.search_status = "Open a folder to search.".into();
+            cx.notify();
+            return;
+        };
+        self.search_query_text = Self::input_value(&self.search_query, cx);
+        self.search_replace_text = Self::input_value(&self.search_replace, cx);
+        self.search_include_text = Self::input_value(&self.search_include, cx);
+        self.search_exclude_text = Self::input_value(&self.search_exclude, cx);
+        let options = self.search_options(cx);
+        self.search_gen = self.search_gen.wrapping_add(1);
+        let generation = self.search_gen;
+        self.search_status = "Searching…".into();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let results = cx
+                .background_spawn(async move { search::search_project(&root, &options) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.search_gen != generation {
+                    return;
+                }
+                match results {
+                    Ok(results) => {
+                        this.search_status = format!(
+                            "{} matches in {} files",
+                            results.match_count,
+                            results.files.len()
+                        );
+                        this.search_results = results;
+                    }
+                    Err(err) => this.search_status = err,
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn replace_one_match(
+        &mut self,
+        path: PathBuf,
+        start: usize,
+        end: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let replacement = Self::input_value(&self.search_replace, cx);
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        let text = text.replace("\r\n", "\n");
+        let next = search::replace_one_in_text(&text, start, end, &replacement);
+        self.write_project_file(&path, &next, cx);
+        self.run_project_search(cx);
+    }
+
+    fn replace_all_matches(&mut self, cx: &mut Context<Self>) {
+        let options = self.search_options(cx);
+        let replacement = Self::input_value(&self.search_replace, cx);
+        let files: Vec<PathBuf> = self
+            .search_results
+            .files
+            .iter()
+            .map(|file| file.path.clone())
+            .collect();
+        for path in files {
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let text = text.replace("\r\n", "\n");
+            if let Ok((next, _)) = search::replace_all_in_text(&text, &options, &replacement) {
+                self.write_project_file(&path, &next, cx);
+            }
+        }
+        self.run_project_search(cx);
+    }
+
+    fn write_project_file(&mut self, path: &Path, text: &str, cx: &mut Context<Self>) {
+        if let Some(ix) = self.workspace.tabs.iter().position(|tab| tab.path == path) {
+            if let Some(tab) = self.workspace.tabs.get_mut(ix) {
+                tab.current_text = text.to_string();
+            }
+            let ending = self.workspace.tabs[ix].line_ending;
+            let _ = write_with_ending(path, text, ending);
+            if let Some(tab) = self.workspace.tabs.get_mut(ix) {
+                tab.mark_saved();
+            }
+        } else {
+            let _ = std::fs::write(path, text);
+        }
+        cx.notify();
+    }
+
+    fn apply_file_edits(&mut self, files: &[workspace_edit::FileEdit], cx: &mut Context<Self>) {
+        let mut open = HashMap::new();
+        for tab in &self.workspace.tabs {
+            open.insert(tab.path.clone(), tab.current_text.clone());
+        }
+        let Ok(updated) = workspace_edit::apply_to_files(files, &open) else {
+            self.status = "Could not apply the workspace edit.".into();
+            cx.notify();
+            return;
+        };
+        for (path, text) in updated {
+            self.write_project_file(&path, &text, cx);
+            if let Some(lsp) = &self.lsp
+                && file_tree::is_rosegold_file(&path)
+            {
+                let _ = lsp.sync_document(&path, &text);
+            }
+        }
+        self.status = "Applied workspace edit".into();
+        cx.notify();
+    }
+
+    fn active_rg(&self, cx: &App) -> Option<(PathBuf, String, usize)> {
+        let tab = self.workspace.active_tab()?;
+        if !file_tree::is_rosegold_file(&tab.path) {
+            return None;
+        }
+        let editor = self.active_editor()?;
+        let offset = editor.read(cx).cursor();
+        Some((tab.path.clone(), tab.current_text.clone(), offset))
+    }
+
+    fn go_to_definition_at_cursor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((path, text, offset)) = self.active_rg(cx) else {
+            self.status = "Go to definition works in .rg files.".into();
+            cx.notify();
+            return;
+        };
+        let Some(lsp) = self.lsp.clone() else {
+            self.status = "Language server is not running.".into();
+            cx.notify();
+            return;
+        };
+        if !lsp.capabilities().definition {
+            self.status = "Language server does not support go to definition.".into();
+            cx.notify();
+            return;
+        }
+        match lsp.definitions(&path, &text, offset) {
+            Ok(links) => {
+                if let Some(link) = links.first() {
+                    if let Some(target) = uri_to_path(link.target_uri.as_str()) {
+                        self.jump_to(
+                            target,
+                            link.target_selection_range.start.line,
+                            link.target_selection_range.start.character,
+                            window,
+                            cx,
+                        );
+                    }
+                } else {
+                    self.status = "No definition found.".into();
+                    cx.notify();
+                }
+            }
+            Err(err) => {
+                self.status = err;
+                cx.notify();
+            }
+        }
+    }
+
+    fn find_references(&mut self, cx: &mut Context<Self>) {
+        let Some((path, text, offset)) = self.active_rg(cx) else {
+            self.status = "Find references works in .rg files.".into();
+            cx.notify();
+            return;
+        };
+        let Some(lsp) = self.lsp.clone() else {
+            self.status = "Language server is not running.".into();
+            cx.notify();
+            return;
+        };
+        match lsp.references(&path, &text, offset) {
+            Ok(locations) => {
+                self.references = locations
+                    .into_iter()
+                    .filter_map(|location| {
+                        let path = uri_to_path(location.uri.as_str())?;
+                        let preview = std::fs::read_to_string(&path)
+                            .ok()
+                            .and_then(|text| {
+                                text.lines()
+                                    .nth(location.range.start.line as usize)
+                                    .map(str::to_string)
+                            })
+                            .unwrap_or_default();
+                        Some(RefHit {
+                            path,
+                            line: location.range.start.line,
+                            character: location.range.start.character,
+                            preview,
+                        })
+                    })
+                    .collect();
+                self.show_output = true;
+                self.bottom_tab = BottomTab::References;
+                self.status = format!("{} references", self.references.len());
+            }
+            Err(err) => self.status = err,
+        }
+        cx.notify();
+    }
+
+    fn rename_symbol(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.active_editor() else {
+            return;
+        };
+        if self
+            .lsp
+            .as_ref()
+            .is_some_and(|lsp| !lsp.capabilities().rename)
+        {
+            self.status = "Language server does not support rename.".into();
+            cx.notify();
+            return;
+        }
+        editor.update(cx, |editor, cx| {
+            editor.rename(window, cx);
+        });
+    }
+
+    fn quick_fix(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.active_editor() else {
+            return;
+        };
+        if self
+            .lsp
+            .as_ref()
+            .is_some_and(|lsp| !lsp.capabilities().code_action)
+        {
+            self.status = "Language server does not support quick fixes.".into();
+            cx.notify();
+            return;
+        }
+        window.dispatch_action(Box::new(gpui_component::input::ToggleCodeActions), cx);
+        let _ = editor;
+    }
+
+    fn refresh_problems(&mut self, cx: &mut Context<Self>) {
+        if self.problem_scan_running {
+            return;
+        }
+        let Some(lsp) = self.lsp.clone() else {
+            self.problems.clear();
+            return;
+        };
+        let root = self.workspace.root.clone();
+        let open: Vec<(PathBuf, String)> = self
+            .workspace
+            .tabs
+            .iter()
+            .filter(|tab| file_tree::is_rosegold_file(&tab.path))
+            .map(|tab| (tab.path.clone(), tab.current_text.clone()))
+            .collect();
+        self.problem_scan_running = true;
+        cx.spawn(async move |this, cx| {
+            let collected = cx
+                .background_spawn(async move { collect_project_diagnostics(&lsp, root, open) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.problem_scan_running = false;
+                this.problems = problems::group(&collected);
+                this.quick_fix_lines = this
+                    .problems
+                    .iter()
+                    .map(|(path, items)| {
+                        let mut lines: Vec<usize> =
+                            items.iter().map(|item| item.line as usize).collect();
+                        lines.sort_unstable();
+                        lines.dedup();
+                        (path.clone(), lines)
+                    })
+                    .collect();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn jump_to(
         &mut self,
         path: PathBuf,
@@ -2233,6 +2854,7 @@ struct RoseLsp {
     client: LspClient,
     path: PathBuf,
     debug: DebugHover,
+    view: WeakEntity<RgideApp>,
 }
 
 struct HintProvider {
@@ -2358,6 +2980,167 @@ impl DefinitionProvider for RoseLsp {
                 .unwrap_or_default())
         })
     }
+}
+
+impl RenameProvider for RoseLsp {
+    fn rename(
+        &self,
+        text: &Rope,
+        offset: usize,
+        new_name: &str,
+        _window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<Vec<TextEdit>>> {
+        let client = self.client.clone();
+        let path = self.path.clone();
+        let source = text.to_string();
+        let new_name = new_name.to_string();
+        let view = self.view.clone();
+        cx.spawn(async move |cx| {
+            let edit = cx
+                .background_spawn({
+                    let client = client.clone();
+                    let path = path.clone();
+                    let source = source.clone();
+                    let new_name = new_name.clone();
+                    async move { client.rename(&path, &source, offset, &new_name) }
+                })
+                .await
+                .map_err(|err| anyhow::anyhow!(err))?
+                .ok_or_else(|| anyhow::anyhow!("Nothing to rename"))?;
+            let files = workspace_edit::file_edits(&edit);
+            let current = path.clone();
+            let mut current_edits = Vec::new();
+            let mut others = Vec::new();
+            for file in files {
+                if file.path == current {
+                    current_edits.extend(file.edits);
+                } else {
+                    others.push(file);
+                }
+            }
+            if !others.is_empty() {
+                let _ = view.update(cx, |this, cx| {
+                    this.apply_file_edits(&others, cx);
+                });
+            }
+            Ok(current_edits)
+        })
+    }
+
+    fn prepare_rename(
+        &self,
+        text: &Rope,
+        offset: usize,
+        _window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<Option<PrepareRenameResponse>>> {
+        let text = text.to_string();
+        cx.background_spawn(async move {
+            let range = word_range(&text, offset);
+            Ok(range.map(PrepareRenameResponse::Range))
+        })
+    }
+}
+
+impl CodeActionProvider for RoseLsp {
+    fn id(&self) -> SharedString {
+        "rosegold".into()
+    }
+
+    fn code_actions(
+        &self,
+        _state: Entity<EditorState>,
+        range: std::ops::Range<usize>,
+        _window: &mut Window,
+        cx: &mut App,
+    ) -> Task<anyhow::Result<Vec<CodeAction>>> {
+        let client = self.client.clone();
+        let path = self.path.clone();
+        let view = self.view.clone();
+        cx.spawn(async move |cx| {
+            let source = view
+                .read_with(cx, |this, _| {
+                    this.workspace
+                        .tabs
+                        .iter()
+                        .find(|tab| tab.path == path)
+                        .map(|tab| tab.current_text.clone())
+                        .unwrap_or_default()
+                })
+                .unwrap_or_default();
+            let actions = cx
+                .background_spawn(async move {
+                    client.code_actions(&path, &source, range.start, range.end)
+                })
+                .await
+                .map_err(|err| anyhow::anyhow!(err))?;
+            Ok(actions)
+        })
+    }
+
+    fn perform_code_action(
+        &self,
+        state: Entity<EditorState>,
+        action: CodeAction,
+        _push_to_history: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Task<anyhow::Result<()>> {
+        let _ = state;
+        if let Some(edit) = action.edit {
+            let files = workspace_edit::file_edits(&edit);
+            let path = self.path.clone();
+            let _ = self.view.update(cx, |this, cx| {
+                this.apply_file_edits(&files, cx);
+                for (ix, tab) in this.workspace.tabs.iter().enumerate() {
+                    if let Some(editor) = this.editors.get(ix).cloned() {
+                        let text = tab.current_text.clone();
+                        editor.update(cx, |editor, cx| {
+                            editor.set_value(text, window, cx);
+                        });
+                    }
+                }
+                let _ = path;
+            });
+        }
+        Task::ready(Ok(()))
+    }
+}
+
+fn word_range(text: &str, offset: usize) -> Option<lsp_types::Range> {
+    let offset = offset.min(text.len());
+    let bytes = text.as_bytes();
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    if offset < bytes.len()
+        && !is_word(bytes[offset])
+        && (offset == 0 || !is_word(bytes[offset - 1]))
+    {
+        return None;
+    }
+    let mut start = offset;
+    while start > 0 && is_word(bytes[start - 1]) {
+        start -= 1;
+    }
+    let mut end = offset;
+    while end < bytes.len() && is_word(bytes[end]) {
+        end += 1;
+    }
+    if start == end {
+        return None;
+    }
+    let start_pos = crate::pos::offset_to_position(text, start);
+    let end_pos = crate::pos::offset_to_position(text, end);
+    Some(lsp_types::Range {
+        start: lsp_types::Position {
+            line: start_pos.line,
+            character: start_pos.character,
+        },
+        end: lsp_types::Position {
+            line: end_pos.line,
+            character: end_pos.character,
+        },
+    })
 }
 
 fn gutter_slots(state: &EditorState, gutter_top: Option<f32>, line_height: f32) -> Vec<RowSlot> {
@@ -2913,7 +3696,26 @@ impl Render for RgideApp {
             }))
             .on_action(cx.listener(|this, _: &TogglePreview, _, cx| this.toggle_preview(cx)))
             .on_action(cx.listener(|this, _: &PreviewToSide, _, cx| this.preview_to_side(cx)))
+            .on_action(
+                cx.listener(|this, _: &CommandPalette, window, cx| this.open_palette(window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &QuickOpen, window, cx| this.open_quick_open(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &ProjectSearch, _, cx| this.show_search(cx)))
+            .on_action(cx.listener(|this, _: &FindReferences, _, cx| this.find_references(cx)))
+            .on_action(cx.listener(|this, _: &ShowProblems, _, cx| this.show_problems(cx)))
+            .on_action(cx.listener(|this, _: &GoToDefinition, window, cx| {
+                this.go_to_definition_at_cursor(window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &RenameSymbol, window, cx| this.rename_symbol(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &QuickFix, window, cx| this.quick_fix(window, cx)))
             .on_action(|_: &Quit, _, cx| cx.quit())
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.handle_shortcut(event, window, cx);
+            }))
             .on_drag_move(
                 cx.listener(|this, event: &DragMoveEvent<ExplorerResize>, _, cx| {
                     this.resize_explorer_to(event.event.position.x.as_f32(), cx);
@@ -2982,12 +3784,23 @@ impl Render for RgideApp {
             .when(self.condition_prompt.is_some(), |this| {
                 this.child(self.render_condition_prompt(cx))
             })
+            .when(self.overlay != Overlay::None, |this| {
+                this.child(self.render_overlay(cx))
+            })
             .child(
                 StatusBar::new()
                     .left(div().text_xs().child(self.status.clone()))
                     .right(
                         h_flex()
                             .gap_3()
+                            .child(
+                                div()
+                                    .id("problem-counts")
+                                    .text_xs()
+                                    .cursor_pointer()
+                                    .child(self.problem_label())
+                                    .on_click(cx.listener(|this, _, _, cx| this.show_problems(cx))),
+                            )
                             .child(div().text_xs().child(branch))
                             .child(div().text_xs().child(self.cursor_label(cx))),
                     ),
@@ -2996,6 +3809,397 @@ impl Render for RgideApp {
 }
 
 impl RgideApp {
+    fn problem_label(&self) -> String {
+        let counts = problems::counts(&self.problems);
+        format!("{} errors, {} warnings", counts.errors, counts.warnings)
+    }
+
+    fn handle_shortcut(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = event.keystroke.key.as_str();
+        let mods = event.keystroke.modifiers;
+        let ctrl = mods.control || mods.platform;
+        if key == "escape" && self.overlay != Overlay::None {
+            self.close_overlay(cx);
+            cx.stop_propagation();
+            return;
+        }
+        if self.overlay != Overlay::None && (key == "up" || key == "down") {
+            let len = if self.overlay == Overlay::Palette {
+                self.palette_matches(cx).len()
+            } else {
+                self.quick_matches(cx).len()
+            };
+            if len > 0 {
+                let index = if self.overlay == Overlay::Palette {
+                    &mut self.palette_index
+                } else {
+                    &mut self.quick_index
+                };
+                if key == "down" {
+                    *index = (*index + 1) % len;
+                } else {
+                    *index = (*index + len - 1) % len;
+                }
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if ctrl && mods.shift && key == "p" {
+            self.open_palette(window, cx);
+            cx.stop_propagation();
+        } else if ctrl && !mods.shift && key == "p" {
+            self.open_quick_open(window, cx);
+            cx.stop_propagation();
+        } else if ctrl && mods.shift && key == "f" {
+            self.show_search(cx);
+            cx.stop_propagation();
+        } else if key == "f12" && mods.shift {
+            self.find_references(cx);
+            cx.stop_propagation();
+        } else if key == "f12" && !mods.shift {
+            self.go_to_definition_at_cursor(window, cx);
+            cx.stop_propagation();
+        } else if key == "f2" {
+            self.rename_symbol(window, cx);
+            cx.stop_propagation();
+        } else if ctrl && key == "." {
+            self.quick_fix(window, cx);
+            cx.stop_propagation();
+        }
+    }
+
+    fn quick_fix_line(&mut self, line: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(editor) = self.active_editor() {
+            editor.update(cx, |state, cx| {
+                state.set_cursor_position(Position::new(line as u32, 0), window, cx);
+            });
+        }
+        self.quick_fix(window, cx);
+    }
+
+    fn render_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = self.overlay == Overlay::Palette;
+        let input = if palette {
+            self.palette_input.clone()
+        } else {
+            self.quick_input.clone()
+        };
+        let selected = if palette {
+            self.palette_index
+        } else {
+            self.quick_index
+        };
+        let mut list = v_flex()
+            .id("overlay-list")
+            .max_h(px(320.))
+            .overflow_y_scroll();
+        if palette {
+            for (ix, item) in self.palette_matches(cx).into_iter().enumerate() {
+                let id = item.2.clone();
+                list = list.child(
+                    h_flex()
+                        .id(("palette-item", ix))
+                        .px_2()
+                        .py_1()
+                        .cursor_pointer()
+                        .when(ix == selected, |this| this.bg(cx.theme().accent))
+                        .child(div().flex_1().text_sm().child(item.0))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(item.1),
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.overlay = Overlay::None;
+                            this.run_command_id(&id, window, cx);
+                        })),
+                );
+            }
+        } else {
+            for (ix, path) in self.quick_matches(cx).into_iter().enumerate() {
+                let label = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("file")
+                    .to_string();
+                let detail = path.display().to_string();
+                let open = path.clone();
+                list = list.child(
+                    v_flex()
+                        .id(("quick-item", ix))
+                        .px_2()
+                        .py_1()
+                        .cursor_pointer()
+                        .when(ix == selected, |this| this.bg(cx.theme().accent))
+                        .child(div().text_sm().child(label))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(detail),
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.overlay = Overlay::None;
+                            this.open_path(open.clone(), window, cx);
+                        })),
+                );
+            }
+        }
+        div()
+            .id("command-overlay")
+            .absolute()
+            .top(px(48.))
+            .left_0()
+            .right_0()
+            .flex()
+            .justify_center()
+            .child(
+                v_flex()
+                    .w(px(560.))
+                    .p_2()
+                    .gap_1()
+                    .bg(cx.theme().background)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .rounded(cx.theme().radius)
+                    .child(Input::new(&input))
+                    .child(list),
+            )
+    }
+
+    fn render_problems(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut list = v_flex()
+            .id("problems-list")
+            .flex_1()
+            .overflow_y_scroll()
+            .px_2();
+        if self.problems.is_empty() {
+            list = list.child(div().text_sm().child("No problems."));
+        }
+        for (path, items) in &self.problems {
+            list = list.child(div().text_sm().pt_1().child(path.display().to_string()));
+            for (ix, item) in items.iter().enumerate() {
+                let path = item.path.clone();
+                let line = item.line;
+                let character = item.character;
+                let label = format!(
+                    "  {}:{}  {}",
+                    item.line + 1,
+                    item.character + 1,
+                    item.message
+                );
+                list = list.child(
+                    div()
+                        .id(("problem", ix as u64 + path_hash(&path)))
+                        .text_xs()
+                        .cursor_pointer()
+                        .child(label)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.jump_to(path.clone(), line, character, window, cx);
+                        })),
+                );
+            }
+        }
+        list
+    }
+
+    fn render_references(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut list = v_flex()
+            .id("references-list")
+            .flex_1()
+            .overflow_y_scroll()
+            .px_2();
+        if self.references.is_empty() {
+            list = list.child(div().text_sm().child("No references."));
+        }
+        for (ix, item) in self.references.iter().enumerate() {
+            let path = item.path.clone();
+            let line = item.line;
+            let character = item.character;
+            let label = format!(
+                "{}:{}  {}",
+                item.path.display(),
+                item.line + 1,
+                item.preview
+            );
+            list = list.child(
+                div()
+                    .id(("reference", ix))
+                    .text_xs()
+                    .cursor_pointer()
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.jump_to(path.clone(), line, character, window, cx);
+                    })),
+            );
+        }
+        list
+    }
+
+    fn render_search(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let replacement = Self::input_value(&self.search_replace, cx);
+        let root = self.workspace.root.clone();
+        let mut results = v_flex()
+            .id("search-results")
+            .flex_1()
+            .min_h(px(80.))
+            .overflow_y_scroll()
+            .px_2();
+        for file in &self.search_results.files {
+            let heading = root
+                .as_ref()
+                .and_then(|root| file.path.strip_prefix(root).ok())
+                .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|| file.path.display().to_string());
+            results = results.child(
+                div()
+                    .text_sm()
+                    .pt_1()
+                    .child(format!("{heading} ({})", file.matches.len())),
+            );
+            for (ix, found) in file.matches.iter().enumerate() {
+                let path = found.path.clone();
+                let line = found.line as u32;
+                let column = found.column as u32;
+                let start = found.start;
+                let end = found.end;
+                let preview = search::preview_replace(
+                    &found.line_text,
+                    found.column,
+                    found.column
+                        + found.line_text[found.column.min(found.line_text.len())..]
+                            .chars()
+                            .take(found.end.saturating_sub(found.start))
+                            .count(),
+                    &replacement,
+                );
+                let label = format!("{}  →  {}", found.line_text, preview);
+                let jump_path = path.clone();
+                results = results.child(
+                    h_flex()
+                        .id(("search-hit", ix as u64 + path_hash(&path)))
+                        .gap_1()
+                        .child(
+                            div()
+                                .id(("search-jump", ix as u64 + path_hash(&path)))
+                                .flex_1()
+                                .text_xs()
+                                .cursor_pointer()
+                                .child(label)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.jump_to(jump_path.clone(), line, column, window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new(("replace-one", ix as u64 + path_hash(&path)))
+                                .ghost()
+                                .cursor_pointer()
+                                .small()
+                                .label("Replace")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.replace_one_match(path.clone(), start, end, cx);
+                                })),
+                        ),
+                );
+            }
+        }
+        v_flex()
+            .id("search-panel")
+            .flex_1()
+            .gap_1()
+            .px_2()
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(div().flex_1().child(Input::new(&self.search_query).small()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Input::new(&self.search_replace).small()),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Input::new(&self.search_include).small()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Input::new(&self.search_exclude).small()),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(
+                        Button::new("search-regex")
+                            .ghost()
+                            .cursor_pointer()
+                            .small()
+                            .label(if self.search_regex {
+                                "Regex on"
+                            } else {
+                                "Regex"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.search_regex = !this.search_regex;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("search-case")
+                            .ghost()
+                            .cursor_pointer()
+                            .small()
+                            .label(if self.search_case { "Case on" } else { "Case" })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.search_case = !this.search_case;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("search-word")
+                            .ghost()
+                            .cursor_pointer()
+                            .small()
+                            .label(if self.search_word { "Word on" } else { "Word" })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.search_word = !this.search_word;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("search-run")
+                            .primary()
+                            .cursor_pointer()
+                            .small()
+                            .label("Search")
+                            .on_click(cx.listener(|this, _, _, cx| this.run_project_search(cx))),
+                    )
+                    .child(
+                        Button::new("search-replace-all")
+                            .ghost()
+                            .cursor_pointer()
+                            .small()
+                            .label("Replace all")
+                            .on_click(cx.listener(|this, _, _, cx| this.replace_all_matches(cx))),
+                    ),
+            )
+            .child(div().text_xs().child(self.search_status.clone()))
+            .child(results)
+    }
+
     fn cursor_label(&self, cx: &App) -> String {
         let Some(editor) = self.active_editor() else {
             return String::new();
@@ -4340,6 +5544,16 @@ impl RgideApp {
                             cx.notify();
                         }),
                     )
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseUpEvent, window, cx| {
+                            if event.modifiers.control || event.modifiers.platform {
+                                this.layout.focus(pane_id);
+                                this.sync_active_from_layout();
+                                this.go_to_definition_at_cursor(window, cx);
+                            }
+                        }),
+                    )
                     .child(self.render_gutter(pane_id, path, cx))
                     .child(
                         div().flex_1().h_full().child(
@@ -4465,10 +5679,16 @@ impl RgideApp {
                     None
                 }
             });
+            let has_fix = self
+                .quick_fix_lines
+                .get(&path)
+                .is_some_and(|lines| lines.contains(&line));
             let mark = if is_main {
                 "▶"
             } else if is_break {
                 "●"
+            } else if has_fix {
+                "💡"
             } else if matches!(
                 severity.flatten(),
                 Some(lsp_types::DiagnosticSeverity::ERROR) | None
@@ -4517,11 +5737,13 @@ impl RgideApp {
                     .text_xs()
                     .on_click(cx.listener({
                         let path = path.to_path_buf();
-                        move |this, _, _, cx| {
+                        move |this, _, window, cx| {
                             this.layout.activate(pane_id, &path);
                             this.sync_active_from_layout();
                             if is_main {
                                 this.run_active(cx);
+                            } else if has_fix {
+                                this.quick_fix_line(line, window, cx);
                             } else {
                                 this.toggle_breakpoint_line(line, cx);
                             }
@@ -4575,11 +5797,42 @@ impl RgideApp {
                                 this.bottom_tab = BottomTab::Debug;
                                 cx.notify();
                             })),
+                    )
+                    .child(
+                        Button::new("tab-problems")
+                            .ghost()
+                            .cursor_pointer()
+                            .small()
+                            .label("Problems")
+                            .on_click(cx.listener(|this, _, _, cx| this.show_problems(cx))),
+                    )
+                    .child(
+                        Button::new("tab-references")
+                            .ghost()
+                            .cursor_pointer()
+                            .small()
+                            .label("References")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.bottom_tab = BottomTab::References;
+                                this.show_output = true;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("tab-search")
+                            .ghost()
+                            .cursor_pointer()
+                            .small()
+                            .label("Search")
+                            .on_click(cx.listener(|this, _, _, cx| this.show_search(cx))),
                     ),
             )
             .child(match self.bottom_tab {
                 BottomTab::Terminal => self.render_terminal(cx).into_any_element(),
                 BottomTab::Debug => self.render_debug_console(cx).into_any_element(),
+                BottomTab::Problems => self.render_problems(cx).into_any_element(),
+                BottomTab::References => self.render_references(cx).into_any_element(),
+                BottomTab::Search => self.render_search(cx).into_any_element(),
             })
     }
 
@@ -5188,6 +6441,88 @@ fn settings_section(title: &str, body: impl IntoElement, cx: &App) -> impl IntoE
                 .bg(cx.theme().sidebar)
                 .child(body),
         )
+}
+
+fn path_hash(path: &Path) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    path.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn project_files(root: &Path) -> Vec<PathBuf> {
+    let ignore = Ignore::load(root);
+    let mut files = Vec::new();
+    collect_files(root, root, &ignore, &mut files);
+    files
+}
+
+fn collect_files(root: &Path, dir: &Path, ignore: &Ignore, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let is_dir = path.is_dir();
+        if ignore.ignored(&rel, is_dir) {
+            continue;
+        }
+        if is_dir {
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name == ".git" || name == "target" || name == "node_modules" {
+                continue;
+            }
+            collect_files(root, &path, ignore, out);
+        } else {
+            out.push(path);
+        }
+    }
+}
+
+fn collect_project_diagnostics(
+    lsp: &LspClient,
+    root: Option<PathBuf>,
+    open: Vec<(PathBuf, String)>,
+) -> Vec<(String, Vec<lsp_types::Diagnostic>)> {
+    if lsp.capabilities().workspace_diagnostic
+        && let Ok(items) = lsp.workspace_diagnostics()
+        && !items.is_empty()
+    {
+        return items;
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for (path, text) in &open {
+        seen.insert(path.clone());
+        let diagnostics = lsp.diagnostics_after_open(path, text);
+        out.push((path_to_uri(path), diagnostics));
+    }
+    if let Some(root) = root {
+        for path in project_files(&root) {
+            if !file_tree::is_rosegold_file(&path) || seen.contains(&path) {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let diagnostics = lsp.diagnostics_after_open(&path, &text);
+            if !diagnostics.is_empty() {
+                out.push((path_to_uri(&path), diagnostics));
+            }
+        }
+    }
+    // Also include anything the server already published.
+    for (uri, diagnostics) in lsp.all_diagnostics() {
+        if !out.iter().any(|(item, _)| item == &uri) && !diagnostics.is_empty() {
+            out.push((uri, diagnostics));
+        }
+    }
+    out
 }
 
 pub fn open_main_window(launch: Launch, cx: &mut App) {
