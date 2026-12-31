@@ -41,6 +41,8 @@ use gpui::PromptLevel;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_component::Disableable;
+use gpui_component::Selectable;
+use gpui_component::button::ButtonGroup;
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
 use gpui_component::highlighter::{Diagnostic as EditorDiagnostic, DiagnosticSeverity};
@@ -52,6 +54,7 @@ use gpui_component::input::{
 };
 use gpui_component::list::ListItem;
 use gpui_component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
+use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::status_bar::StatusBar;
 use gpui_component::switch::Switch;
 use gpui_component::tree::{TreeEvent, TreeItem, TreeState, tree};
@@ -3768,6 +3771,8 @@ impl Render for RgideApp {
             .id("rgide")
             .relative()
             .size_full()
+            .min_h(px(0.))
+            .overflow_hidden()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .on_action(
@@ -3935,15 +3940,26 @@ impl Render for RgideApp {
             .child(
                 v_flex()
                     .flex_1()
+                    .min_h(px(0.))
+                    .overflow_hidden()
                     .child(
                         h_flex()
                             .flex_1()
+                            .min_h(px(0.))
+                            .overflow_hidden()
                             .child(self.render_activity_bar(cx))
                             .child(self.render_explorer_slot(cx))
                             .when(self.show_explorer, |this| {
                                 this.child(self.render_explorer_handle(cx))
                             })
-                            .child(div().flex_1().h_full().child(self.render_center(cx))),
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .h_full()
+                                    .min_h(px(0.))
+                                    .overflow_hidden()
+                                    .child(self.render_center(cx)),
+                            ),
                     )
                     .when(self.show_output, |this| {
                         this.child(self.render_output_handle(cx))
@@ -4070,7 +4086,8 @@ impl RgideApp {
         let mut list = v_flex()
             .id("overlay-list")
             .max_h(px(320.))
-            .overflow_y_scroll();
+            .min_h(px(0.))
+            .overflow_y_scrollbar();
         if palette {
             for (ix, item) in self.palette_matches(cx).into_iter().enumerate() {
                 let id = item.2.clone();
@@ -4149,8 +4166,9 @@ impl RgideApp {
     fn render_problems(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut list = v_flex()
             .id("problems-list")
-            .flex_1()
-            .overflow_y_scroll()
+            .size_full()
+            .min_h(px(0.))
+            .overflow_y_scrollbar()
             .px_2();
         if self.problems.is_empty() {
             list = list.child(div().text_sm().child("No problems."));
@@ -4194,8 +4212,9 @@ impl RgideApp {
     fn render_references(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut list = v_flex()
             .id("references-list")
-            .flex_1()
-            .overflow_y_scroll()
+            .size_full()
+            .min_h(px(0.))
+            .overflow_y_scrollbar()
             .px_2();
         if self.references.is_empty() {
             list = list.child(div().text_sm().child("No references."));
@@ -4230,8 +4249,8 @@ impl RgideApp {
         let mut results = v_flex()
             .id("search-results")
             .flex_1()
-            .min_h(px(80.))
-            .overflow_y_scroll()
+            .min_h(px(0.))
+            .overflow_y_scrollbar()
             .px_2();
         for file in &self.search_results.files {
             let heading = root
@@ -4293,7 +4312,8 @@ impl RgideApp {
         }
         v_flex()
             .id("search-panel")
-            .flex_1()
+            .size_full()
+            .min_h(px(0.))
             .gap_1()
             .px_2()
             .child(
@@ -4626,7 +4646,7 @@ impl RgideApp {
             .bg(cx.theme().sidebar)
             .text_color(cx.theme().sidebar_foreground)
             .child(div().px_2().py_1().text_xs().child(title.to_string()))
-            .child(div().flex_1().overflow_hidden().child(body))
+            .child(div().flex_1().min_h(px(0.)).overflow_hidden().child(body))
             .into_any_element()
     }
 
@@ -4641,9 +4661,11 @@ impl RgideApp {
         let colors = mod_blocks::assigned_colors(&mod_blocks::module_names(&text), &self.settings);
         let mut list = v_flex()
             .id("outline-list")
+            .size_full()
+            .min_h(px(0.))
             .gap_1()
             .px_2()
-            .overflow_y_scroll();
+            .overflow_y_scrollbar();
         if items.is_empty() {
             list = list.child(
                 div()
@@ -4680,18 +4702,22 @@ impl RgideApp {
                 }
             })));
         }
-        v_flex().size_full().child(list.flex_1()).child(
-            div().px_2().py_1().child(
-                Button::new("open-module-graph")
-                    .ghost()
-                    .cursor_pointer()
-                    .small()
-                    .icon(icons::lucide(LucideIcon::Network))
-                    .label("Module graph")
-                    .tooltip("Open the module graph")
-                    .on_click(cx.listener(|this, _, _, cx| this.open_module_graph(cx))),
-            ),
-        )
+        v_flex()
+            .size_full()
+            .min_h(px(0.))
+            .child(list.flex_1().min_h(px(0.)))
+            .child(
+                div().px_2().py_1().child(
+                    Button::new("open-module-graph")
+                        .ghost()
+                        .cursor_pointer()
+                        .small()
+                        .icon(icons::lucide(LucideIcon::Network))
+                        .label("Module graph")
+                        .tooltip("Open the module graph")
+                        .on_click(cx.listener(|this, _, _, cx| this.open_module_graph(cx))),
+                ),
+            )
     }
 
     fn reload_extensions(&mut self, cx: &mut Context<Self>) {
@@ -4860,7 +4886,12 @@ impl RgideApp {
             );
             body = body.child(row);
         }
-        body
+        div()
+            .id("extensions-scroll")
+            .size_full()
+            .min_h(px(0.))
+            .overflow_y_scrollbar()
+            .child(body)
     }
 
     fn render_toolbar(
@@ -5242,6 +5273,8 @@ impl RgideApp {
         v_flex()
             .w(px(self.explorer_width))
             .h_full()
+            .min_h(px(0.))
+            .overflow_hidden()
             .bg(cx.theme().sidebar)
             .text_color(cx.theme().sidebar_foreground)
             .child(
@@ -5259,75 +5292,83 @@ impl RgideApp {
                 ),
             )
             .child(
-                tree(
-                    &self.tree_state,
-                    move |ix, entry, _selected, _window, cx| {
-                        view.update(cx, |_, cx| {
-                            let item = entry.item();
-                            let path = PathBuf::from(item.id.as_str());
-                            let icon = icons::lucide(file_icon(
-                                &path,
-                                entry.is_folder(),
-                                entry.is_expanded(),
-                            ))
-                            .text_color(cx.theme().sidebar_foreground);
-                            let chevron = if entry.is_folder() {
-                                if entry.is_expanded() {
-                                    icons::lucide(LucideIcon::ChevronDown)
-                                } else {
-                                    icons::lucide(LucideIcon::ChevronRight)
-                                }
-                            } else {
-                                icons::lucide(LucideIcon::Minus)
-                            };
-                            let color = root
-                                .as_ref()
-                                .and_then(|root| git.status_for(root, &path).map(status_color));
-                            ListItem::new(ix)
-                                .w_full()
-                                .cursor_pointer()
-                                .rounded(cx.theme().radius)
-                                .py_0p5()
-                                .px_2()
-                                .pl(px(12.) * entry.depth() + px(6.))
-                                .child(
-                                    h_flex().gap_1().child(chevron).child(icon).child(
-                                        div()
-                                            .when_some(color, |this, color| this.text_color(color))
-                                            .child(item.label.clone()),
-                                    ),
-                                )
-                                .on_click(cx.listener({
-                                    let item = item.clone();
-                                    move |this, _, window, cx| {
-                                        if item.is_folder() {
-                                            return;
-                                        }
-                                        this.open_path(PathBuf::from(item.id.as_str()), window, cx);
+                div().flex_1().min_h(px(0.)).overflow_hidden().child(
+                    tree(
+                        &self.tree_state,
+                        move |ix, entry, _selected, _window, cx| {
+                            view.update(cx, |_, cx| {
+                                let item = entry.item();
+                                let path = PathBuf::from(item.id.as_str());
+                                let icon = icons::lucide(file_icon(
+                                    &path,
+                                    entry.is_folder(),
+                                    entry.is_expanded(),
+                                ))
+                                .text_color(cx.theme().sidebar_foreground);
+                                let chevron = if entry.is_folder() {
+                                    if entry.is_expanded() {
+                                        icons::lucide(LucideIcon::ChevronDown)
+                                    } else {
+                                        icons::lucide(LucideIcon::ChevronRight)
                                     }
-                                }))
-                        })
-                    },
-                )
-                .text_sm()
-                .p_1()
-                .h_full()
-                .context_menu({
-                    let view = menu_view.clone();
-                    move |_, entry, menu, _, cx| {
-                        let items = view
-                            .read(cx)
-                            .extensions
-                            .menu_items(rgide_ext_api::MenuTarget::Explorer);
-                        explorer_menu(
-                            menu,
-                            view.clone(),
-                            entry.item().id.to_string(),
-                            entry.is_folder(),
-                            items,
-                        )
-                    }
-                }),
+                                } else {
+                                    icons::lucide(LucideIcon::Minus)
+                                };
+                                let color = root
+                                    .as_ref()
+                                    .and_then(|root| git.status_for(root, &path).map(status_color));
+                                ListItem::new(ix)
+                                    .w_full()
+                                    .cursor_pointer()
+                                    .rounded(cx.theme().radius)
+                                    .py_0p5()
+                                    .px_2()
+                                    .pl(px(12.) * entry.depth() + px(6.))
+                                    .child(
+                                        h_flex().gap_1().child(chevron).child(icon).child(
+                                            div()
+                                                .when_some(color, |this, color| {
+                                                    this.text_color(color)
+                                                })
+                                                .child(item.label.clone()),
+                                        ),
+                                    )
+                                    .on_click(cx.listener({
+                                        let item = item.clone();
+                                        move |this, _, window, cx| {
+                                            if item.is_folder() {
+                                                return;
+                                            }
+                                            this.open_path(
+                                                PathBuf::from(item.id.as_str()),
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    }))
+                            })
+                        },
+                    )
+                    .text_sm()
+                    .p_1()
+                    .h_full()
+                    .context_menu({
+                        let view = menu_view.clone();
+                        move |_, entry, menu, _, cx| {
+                            let items = view
+                                .read(cx)
+                                .extensions
+                                .menu_items(rgide_ext_api::MenuTarget::Explorer);
+                            explorer_menu(
+                                menu,
+                                view.clone(),
+                                entry.item().id.to_string(),
+                                entry.is_folder(),
+                                items,
+                            )
+                        }
+                    }),
+                ),
             )
     }
 
@@ -5335,11 +5376,18 @@ impl RgideApp {
         if self.diff_state.is_some() {
             return self.render_diff(cx);
         }
-        if self.settings_active || self.graph_active {
+        if self.graph_active {
             return v_flex()
                 .size_full()
+                .min_h(px(0.))
                 .child(self.render_pane_tabs(self.layout.focused, cx))
-                .child(self.render_editor(cx))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h(px(0.))
+                        .overflow_hidden()
+                        .child(self.render_editor(cx)),
+                )
                 .into_any_element();
         }
         self.render_layout(&self.layout.root, cx)
@@ -5385,16 +5433,54 @@ impl RgideApp {
                 if axis == Axis::Right {
                     h_flex()
                         .size_full()
-                        .child(div().h_full().w(relative(ratio)).child(first))
+                        .min_h(px(0.))
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h_full()
+                                .min_h(px(0.))
+                                .min_w(px(0.))
+                                .overflow_hidden()
+                                .w(relative(ratio))
+                                .child(first),
+                        )
                         .child(divider)
-                        .child(div().h_full().flex_1().child(second))
+                        .child(
+                            div()
+                                .h_full()
+                                .min_h(px(0.))
+                                .min_w(px(0.))
+                                .overflow_hidden()
+                                .flex_1()
+                                .child(second),
+                        )
                         .into_any_element()
                 } else {
                     v_flex()
                         .size_full()
-                        .child(div().w_full().h(relative(ratio)).child(first))
+                        .min_h(px(0.))
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .w_full()
+                                .min_h(px(0.))
+                                .min_w(px(0.))
+                                .overflow_hidden()
+                                .h(relative(ratio))
+                                .child(first),
+                        )
                         .child(divider)
-                        .child(div().w_full().flex_1().child(second))
+                        .child(
+                            div()
+                                .w_full()
+                                .min_h(px(0.))
+                                .min_w(px(0.))
+                                .overflow_hidden()
+                                .flex_1()
+                                .child(second),
+                        )
                         .into_any_element()
                 }
             }
@@ -5405,6 +5491,7 @@ impl RgideApp {
         let focused = self.layout.focused == pane_id;
         v_flex()
             .size_full()
+            .min_h(px(0.))
             .border_1()
             .border_color(if focused {
                 cx.theme().primary
@@ -5413,7 +5500,15 @@ impl RgideApp {
             })
             .child(self.render_pane_tabs(pane_id, cx))
             .child(self.render_preview_bar(pane_id, cx))
-            .child(self.render_pane_body(pane_id, cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_hidden()
+                    .child(self.render_pane_body(pane_id, cx)),
+            )
             .into_any_element()
     }
 
@@ -5634,10 +5729,10 @@ impl RgideApp {
                     })),
             );
         }
-        if self.settings_tab {
+        if self.settings_tab && self.layout.focused == pane_id {
             row = row.child(
                 h_flex()
-                    .id("tab-settings")
+                    .id(("tab-settings", pane_id))
                     .px_2()
                     .h_full()
                     .gap_1()
@@ -5664,7 +5759,9 @@ impl RgideApp {
                                 cx.notify();
                             })),
                     )
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.layout.focus(pane_id);
+                        this.sync_active_from_layout();
                         this.settings_active = true;
                         this.graph_active = false;
                         cx.notify();
@@ -5675,6 +5772,9 @@ impl RgideApp {
     }
 
     fn render_pane_body(&self, pane_id: u64, cx: &mut Context<Self>) -> AnyElement {
+        if self.settings_active && self.layout.focused == pane_id {
+            return self.render_settings_tab(pane_id, cx).into_any_element();
+        }
         let Some(pane) = self.layout.pane(pane_id) else {
             return div().into_any_element();
         };
@@ -5714,7 +5814,8 @@ impl RgideApp {
         div()
             .id(("preview", pane_id))
             .size_full()
-            .overflow_y_scroll()
+            .min_h(px(0.))
+            .overflow_y_scrollbar()
             .p_3()
             .on_mouse_down(
                 MouseButton::Left,
@@ -5802,7 +5903,9 @@ impl RgideApp {
 
     fn render_editor(&self, cx: &mut Context<Self>) -> impl IntoElement {
         if self.settings_active {
-            return self.render_settings_tab(cx).into_any_element();
+            return self
+                .render_settings_tab(self.layout.focused, cx)
+                .into_any_element();
         }
         if self.graph_active {
             return self.render_module_graph(cx).into_any_element();
@@ -6078,6 +6181,7 @@ impl RgideApp {
         v_flex()
             .w_full()
             .h(px(self.output_height))
+            .min_h(px(0.))
             .bg(cx.theme().muted)
             .child(
                 h_flex()
@@ -6162,26 +6266,34 @@ impl RgideApp {
                             .on_click(cx.listener(|this, _, _, cx| this.show_repl(cx))),
                     ),
             )
-            .child(match self.bottom_tab {
-                BottomTab::Terminal => self.render_terminal(cx).into_any_element(),
-                BottomTab::Debug => self.render_debug_console(cx).into_any_element(),
-                BottomTab::Problems => self.render_problems(cx).into_any_element(),
-                BottomTab::References => self.render_references(cx).into_any_element(),
-                BottomTab::Search => self.render_search(cx).into_any_element(),
-                BottomTab::Tests => self.render_tests(cx).into_any_element(),
-                BottomTab::Repl => self.render_repl(cx).into_any_element(),
-            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_hidden()
+                    .child(match self.bottom_tab {
+                        BottomTab::Terminal => self.render_terminal(cx).into_any_element(),
+                        BottomTab::Debug => self.render_debug_console(cx).into_any_element(),
+                        BottomTab::Problems => self.render_problems(cx).into_any_element(),
+                        BottomTab::References => self.render_references(cx).into_any_element(),
+                        BottomTab::Search => self.render_search(cx).into_any_element(),
+                        BottomTab::Tests => self.render_tests(cx).into_any_element(),
+                        BottomTab::Repl => self.render_repl(cx).into_any_element(),
+                    }),
+            )
     }
 
     fn render_terminal(&self, cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()
-            .flex_1()
+            .size_full()
+            .min_h(px(0.))
             .child(
                 div()
                     .id("terminal-output")
                     .flex_1()
+                    .min_h(px(0.))
                     .px_2()
-                    .overflow_y_scroll()
+                    .overflow_y_scrollbar()
                     .context_menu(|menu, _, _| {
                         menu.menu_with_icon(
                             "Copy",
@@ -6323,9 +6435,10 @@ impl RgideApp {
         v_flex()
             .id("debug-panel")
             .size_full()
+            .min_h(px(0.))
             .px_2()
             .gap_2()
-            .overflow_y_scroll()
+            .overflow_y_scrollbar()
             .child(div().text_xs().child(caps))
             .child(stack)
             .child(vars)
@@ -6347,13 +6460,15 @@ impl RgideApp {
 
     fn render_debug_console(&self, cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()
-            .flex_1()
+            .size_full()
+            .min_h(px(0.))
             .child(
                 div()
                     .id("debug-output")
                     .flex_1()
+                    .min_h(px(0.))
                     .px_2()
-                    .overflow_y_scroll()
+                    .overflow_y_scrollbar()
                     .font_family(cx.theme().mono_font_family.clone())
                     .text_sm()
                     .child(if self.debug_output.is_empty() {
@@ -6497,10 +6612,11 @@ impl RgideApp {
             } => {
                 let mut body = v_flex()
                     .id("git-changes")
-                    .flex_1()
+                    .size_full()
+                    .min_h(px(0.))
                     .px_2()
                     .gap_1()
-                    .overflow_y_scroll();
+                    .overflow_y_scrollbar();
                 body = body.child(
                     h_flex()
                         .gap_1()
@@ -7049,7 +7165,12 @@ impl RgideApp {
     }
 
     fn render_tests(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut list = v_flex().id("test-tree").flex_1().overflow_y_scroll().px_2();
+        let mut list = v_flex()
+            .id("test-tree")
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scrollbar()
+            .px_2();
         let mut current = PathBuf::new();
         for (ix, test) in self.discovered_tests.iter().enumerate() {
             if test.file != current {
@@ -7122,7 +7243,8 @@ impl RgideApp {
             );
         }
         v_flex()
-            .flex_1()
+            .size_full()
+            .min_h(px(0.))
             .child(
                 h_flex()
                     .gap_1()
@@ -7158,13 +7280,15 @@ impl RgideApp {
 
     fn render_repl(&self, cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()
-            .flex_1()
+            .size_full()
+            .min_h(px(0.))
             .child(
                 div()
                     .id("repl-output")
                     .flex_1()
+                    .min_h(px(0.))
                     .px_2()
-                    .overflow_y_scroll()
+                    .overflow_y_scrollbar()
                     .child(self.repl_output.clone()),
             )
             .child(
@@ -7257,7 +7381,7 @@ impl RgideApp {
             .into_any_element()
     }
 
-    fn render_settings_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_settings_tab(&self, pane_id: u64, cx: &mut Context<Self>) -> impl IntoElement {
         let names = self.project_modules();
         let assigned = mod_blocks::assigned_colors(&names, &self.settings);
         let compiler_detail = if let Some(error) = &self.compiler_version_error {
@@ -7358,11 +7482,14 @@ impl RgideApp {
 
         let keybindings = self.render_keybindings(cx);
         div()
-            .id("settings-tab")
-            .size_full()
-            .overflow_y_scroll()
+            .id(("settings-tab", pane_id))
+            .flex_1()
+            .h_full()
+            .min_h(px(0.))
             .bg(cx.theme().background)
             .p_4()
+            .overflow_y_scrollbar()
+            .id(("settings-scroll", pane_id))
             .child(
                 v_flex()
                     .gap_4()
@@ -7441,76 +7568,76 @@ impl RgideApp {
                     ))
                     .child(settings_section(
                         "Appearance",
-                        h_flex()
+                        v_flex()
                             .gap_2()
                             .child(
-                                Button::new("theme-dark")
-                                    .ghost()
-                                    .cursor_pointer()
-                                    .small()
-                                    .label("Dark")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.set_theme("dark", cx);
+                                ButtonGroup::new("theme-choice")
+                                    .outline()
+                                    .child(Button::new("theme-dark").label("Dark").selected(
+                                        theme_choice_selected(&self.settings.theme, "dark"),
+                                    ))
+                                    .child(Button::new("theme-light").label("Light").selected(
+                                        theme_choice_selected(&self.settings.theme, "light"),
+                                    ))
+                                    .on_click(cx.listener(|this, clicks: &Vec<usize>, _, cx| {
+                                        if clicks.contains(&0) {
+                                            this.set_theme("dark", cx);
+                                        } else if clicks.contains(&1) {
+                                            this.set_theme("light", cx);
+                                        }
                                     })),
                             )
                             .child(
-                                Button::new("theme-light")
-                                    .ghost()
-                                    .cursor_pointer()
-                                    .small()
-                                    .label("Light")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.set_theme("light", cx);
+                                ButtonGroup::new("blame-choice")
+                                    .outline()
+                                    .child(
+                                        Button::new("blame-on")
+                                            .label("Blame on")
+                                            .selected(self.settings.inline_blame),
+                                    )
+                                    .child(
+                                        Button::new("blame-off")
+                                            .label("Blame off")
+                                            .selected(!self.settings.inline_blame),
+                                    )
+                                    .on_click(cx.listener(|this, clicks: &Vec<usize>, _, cx| {
+                                        let want_on = clicks.contains(&0);
+                                        if this.settings.inline_blame != want_on {
+                                            this.toggle_blame(cx);
+                                        }
                                     })),
-                            )
-                            .child(
-                                Button::new("toggle-blame")
-                                    .ghost()
-                                    .cursor_pointer()
-                                    .small()
-                                    .label(if self.settings.inline_blame {
-                                        "Blame on"
-                                    } else {
-                                        "Blame off"
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| this.toggle_blame(cx))),
                             ),
                         cx,
                     ))
                     .child(settings_section(
                         "Auto-save",
-                        h_flex()
-                            .gap_2()
+                        ButtonGroup::new("autosave-choice")
+                            .outline()
                             .child(
-                                Button::new("autosave-off")
-                                    .ghost()
-                                    .cursor_pointer()
-                                    .small()
-                                    .label("Off")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.set_autosave("off", cx);
-                                    })),
+                                Button::new("autosave-off").label("Off").selected(
+                                    autosave_choice_selected(&self.settings.autosave, "off"),
+                                ),
                             )
-                            .child(
-                                Button::new("autosave-delay")
-                                    .ghost()
-                                    .cursor_pointer()
-                                    .small()
-                                    .label("After delay")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.set_autosave("delay", cx);
-                                    })),
-                            )
+                            .child(Button::new("autosave-delay").label("After delay").selected(
+                                autosave_choice_selected(&self.settings.autosave, "delay"),
+                            ))
                             .child(
                                 Button::new("autosave-focus")
-                                    .ghost()
-                                    .cursor_pointer()
-                                    .small()
                                     .label("On focus change")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.set_autosave("focus", cx);
-                                    })),
-                            ),
+                                    .selected(autosave_choice_selected(
+                                        &self.settings.autosave,
+                                        "focus",
+                                    )),
+                            )
+                            .on_click(cx.listener(|this, clicks: &Vec<usize>, _, cx| {
+                                if clicks.contains(&0) {
+                                    this.set_autosave("off", cx);
+                                } else if clicks.contains(&1) {
+                                    this.set_autosave("delay", cx);
+                                } else if clicks.contains(&2) {
+                                    this.set_autosave("focus", cx);
+                                }
+                            })),
                         cx,
                     ))
                     .child(settings_section("Keybindings", keybindings, cx))
@@ -7533,6 +7660,22 @@ impl RgideApp {
                     )),
             )
     }
+}
+
+fn theme_choice_selected(theme: &str, choice: &str) -> bool {
+    if choice == "light" {
+        theme == "light"
+    } else {
+        theme != "light"
+    }
+}
+
+fn autosave_choice_selected(mode: &str, choice: &str) -> bool {
+    let current = match mode {
+        "delay" | "focus" => mode,
+        _ => "off",
+    };
+    current == choice
 }
 
 fn settings_section(title: &str, body: impl IntoElement, cx: &App) -> impl IntoElement {
@@ -7691,4 +7834,24 @@ pub fn open_main_window(launch: Launch, cx: &mut App) {
         },
     )
     .detach_and_log_err(cx);
+}
+
+#[cfg(test)]
+mod settings_choice_tests {
+    use super::{autosave_choice_selected, theme_choice_selected};
+
+    #[test]
+    fn appearance_and_autosave_choices_mark_the_active_option() {
+        assert!(theme_choice_selected("dark", "dark"));
+        assert!(!theme_choice_selected("dark", "light"));
+        assert!(theme_choice_selected("light", "light"));
+        assert!(!theme_choice_selected("light", "dark"));
+        assert!(theme_choice_selected("", "dark"));
+
+        assert!(autosave_choice_selected("off", "off"));
+        assert!(autosave_choice_selected("delay", "delay"));
+        assert!(autosave_choice_selected("focus", "focus"));
+        assert!(!autosave_choice_selected("delay", "off"));
+        assert!(autosave_choice_selected("unknown", "off"));
+    }
 }
