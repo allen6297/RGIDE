@@ -4563,16 +4563,18 @@ impl RgideApp {
                     ))
                     .child(settings_section(
                         "Extensions",
-                        Button::new("settings-extensions")
-                            .ghost()
-                            .cursor_pointer()
-                            .small()
-                            .label("Open Extensions")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.activity = ActivityView::Extensions;
-                                this.show_explorer = true;
-                                cx.notify();
-                            })),
+                        h_flex().child(
+                            Button::new("settings-extensions")
+                                .ghost()
+                                .cursor_pointer()
+                                .small()
+                                .label("Open Extensions")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.activity = ActivityView::Extensions;
+                                    this.show_explorer = true;
+                                    cx.notify();
+                                })),
+                        ),
                         cx,
                     )),
             )
