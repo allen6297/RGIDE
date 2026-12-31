@@ -69,6 +69,7 @@ use lsp_types::{
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -288,6 +289,9 @@ pub struct RgideApp {
     breakpoints: BreakpointStore,
     pane_gutters: RefCell<HashMap<u64, Rc<RefCell<Option<Bounds<Pixels>>>>>>,
     gutter_menu_line: Rc<std::cell::Cell<Option<usize>>>,
+    applied_diagnostics: HashMap<PathBuf, u64>,
+    main_line_cache: RefCell<HashMap<PathBuf, (u64, Vec<usize>)>>,
+    markdown_block_cache: RefCell<Option<(u64, Vec<MarkdownBlock>)>>,
     layout: Layout,
     split_drag: Option<(u64, Axis, f32, f32)>,
     git_refreshing: bool,
@@ -456,6 +460,9 @@ impl RgideApp {
             breakpoints: BreakpointStore::load(),
             pane_gutters: RefCell::new(HashMap::new()),
             gutter_menu_line: Rc::new(std::cell::Cell::new(None)),
+            applied_diagnostics: HashMap::new(),
+            main_line_cache: RefCell::new(HashMap::new()),
+            markdown_block_cache: RefCell::new(None),
             layout: Layout::default(),
             split_drag: None,
             git_refreshing: false,
@@ -763,6 +770,7 @@ impl RgideApp {
             path: path.clone(),
             debug: self.debug_hover.clone(),
             view: cx.entity().downgrade(),
+            hover_cache: Arc::new(Mutex::new(None)),
         });
         let view = cx.entity().downgrade();
         editor.update(cx, |state, cx| {
@@ -1390,7 +1398,15 @@ impl RgideApp {
         if !self.markdown_supported {
             return Vec::new();
         }
-        markdown_run::local_blocks(text)
+        let fingerprint = text_fingerprint(text);
+        if let Some((cached, blocks)) = self.markdown_block_cache.borrow().as_ref()
+            && *cached == fingerprint
+        {
+            return blocks.clone();
+        }
+        let blocks = markdown_run::local_blocks(text);
+        *self.markdown_block_cache.borrow_mut() = Some((fingerprint, blocks.clone()));
+        blocks
     }
 
     fn set_backend(&mut self, backend: Backend, cx: &mut Context<Self>) {
@@ -1869,11 +1885,17 @@ impl RgideApp {
                         continue;
                     };
                     let text = tab.current_text.clone();
-                    let diagnostics = if file_tree::is_rosegold_file(&tab.path) {
-                        lsp.diagnostics_for(&path_to_uri(&tab.path))
+                    let path = tab.path.clone();
+                    let diagnostics = if file_tree::is_rosegold_file(&path) {
+                        lsp.diagnostics_for(&path_to_uri(&path))
                     } else {
                         Vec::new()
                     };
+                    let fingerprint = diagnostic_fingerprint(&text, &diagnostics);
+                    if self.applied_diagnostics.get(&path) == Some(&fingerprint) {
+                        continue;
+                    }
+                    self.applied_diagnostics.insert(path, fingerprint);
                     editor.update(cx, |state, cx| {
                         if let Some(set) = state.diagnostics_mut() {
                             set.clear();
@@ -1914,7 +1936,7 @@ impl RgideApp {
             cx.spawn_in(window, async move |this, window| {
                 window
                     .background_executor()
-                    .timer(Duration::from_millis(400))
+                    .timer(Duration::from_millis(2000))
                     .await;
                 this.update(window, |this, cx| {
                     this.poll_armed = false;
@@ -3053,11 +3075,18 @@ impl DebugHover {
     }
 }
 
+struct CachedHover {
+    range: Range<usize>,
+    fingerprint: u64,
+    hover: Option<Hover>,
+}
+
 struct RoseLsp {
     client: LspClient,
     path: PathBuf,
     debug: DebugHover,
     view: WeakEntity<RgideApp>,
+    hover_cache: Arc<Mutex<Option<CachedHover>>>,
 }
 
 struct HintProvider {
@@ -3136,10 +3165,42 @@ impl HoverProvider for RoseLsp {
     ) -> Task<Result<Option<Hover>>> {
         let client = self.client.clone();
         let path = self.path.clone();
-        let source = text.to_string();
+        // Rope clone is shared. The full-file String is built off the UI thread.
+        let rope = text.clone();
         let debug = self.debug.clone();
+        let cache = self.hover_cache.clone();
+        let debugging = debug.stopped.load(Ordering::SeqCst);
+        if !debugging {
+            let range = identifier_range_in_rope(&rope, offset).unwrap_or(offset..offset);
+            let fingerprint = rope_fingerprint(&rope);
+            if let Ok(guard) = cache.lock()
+                && let Some(hit) = guard.as_ref()
+                && hit.range == range
+                && hit.fingerprint == fingerprint
+            {
+                return Task::ready(Ok(hit.hover.clone()));
+            }
+        }
+        // The editor already waits 150ms before the first hover. Once a popover
+        // is open, every word change asks immediately. Wait until the pointer
+        // rests so a sweep across the file does not queue language-server work.
+        let delay = cx.background_executor().timer(Duration::from_millis(300));
         cx.background_spawn(async move {
-            if debug.stopped.load(Ordering::SeqCst) {
+            if !debugging {
+                delay.await;
+            }
+            let range = identifier_range_in_rope(&rope, offset).unwrap_or(offset..offset);
+            let fingerprint = rope_fingerprint(&rope);
+            let source = rope.to_string();
+            if !debugging
+                && let Ok(guard) = cache.lock()
+                && let Some(hit) = guard.as_ref()
+                && hit.range == range
+                && hit.fingerprint == fingerprint
+            {
+                return Ok(hit.hover.clone());
+            }
+            if debugging {
                 if let Some(expr) = identifier_at(&source, offset) {
                     if let Some(session) = debug.session() {
                         if session.capabilities().evaluate_for_hovers {
@@ -3158,10 +3219,18 @@ impl HoverProvider for RoseLsp {
                     }
                 }
             }
-            match client.hover(&path, &source, offset) {
-                Ok(hover) => Ok(hover),
-                Err(_) => Ok(None),
+            let hover = match client.hover(&path, &source, offset) {
+                Ok(hover) => hover,
+                Err(_) => None,
+            };
+            if !debugging && let Ok(mut guard) = cache.lock() {
+                *guard = Some(CachedHover {
+                    range,
+                    fingerprint,
+                    hover: hover.clone(),
+                });
             }
+            Ok(hover)
         })
     }
 }
@@ -3862,7 +3931,7 @@ fn parse_hex_color(hex: &str) -> Option<gpui::Hsla> {
     Some(rgb(value).into())
 }
 
-fn identifier_at(source: &str, offset: usize) -> Option<String> {
+fn identifier_range(source: &str, offset: usize) -> Option<Range<usize>> {
     if source.is_empty() {
         return None;
     }
@@ -3886,11 +3955,68 @@ fn identifier_at(source: &str, offset: usize) -> Option<String> {
             break;
         }
     }
-    if start == end {
-        None
-    } else {
-        Some(source[start..end].to_string())
+    if start == end { None } else { Some(start..end) }
+}
+
+fn identifier_at(source: &str, offset: usize) -> Option<String> {
+    let range = identifier_range(source, offset)?;
+    Some(source[range].to_string())
+}
+
+fn text_fingerprint(text: &str) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn rope_fingerprint(text: &Rope) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for chunk in text.chunks() {
+        chunk.hash(&mut hasher);
     }
+    hasher.finish()
+}
+
+fn identifier_range_in_rope(text: &Rope, offset: usize) -> Option<Range<usize>> {
+    let len = text.len();
+    if len == 0 {
+        return None;
+    }
+    let offset = offset.min(len);
+    let mut start = offset;
+    while start > 0 {
+        let ch = text.byte(start - 1) as char;
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '.' {
+            start -= 1;
+        } else {
+            break;
+        }
+    }
+    let mut end = offset;
+    while end < len {
+        let ch = text.byte(end) as char;
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '.' {
+            end += 1;
+        } else {
+            break;
+        }
+    }
+    if start == end { None } else { Some(start..end) }
+}
+
+fn diagnostic_fingerprint(text: &str, diagnostics: &[lsp_types::Diagnostic]) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    diagnostics.len().hash(&mut hasher);
+    for diagnostic in diagnostics {
+        diagnostic.range.start.line.hash(&mut hasher);
+        diagnostic.range.start.character.hash(&mut hasher);
+        diagnostic.range.end.line.hash(&mut hasher);
+        diagnostic.range.end.character.hash(&mut hasher);
+        diagnostic.message.hash(&mut hasher);
+        format!("{:?}", diagnostic.severity).hash(&mut hasher);
+    }
+    hasher.finish()
 }
 
 fn gutter_decorations(text: &str, marks: &[(usize, GutterMark)]) -> Vec<GutterDecoration> {
@@ -6325,7 +6451,17 @@ impl RgideApp {
         let path = tab.path.clone();
         let rosegold = file_tree::is_rosegold_file(&path);
         let mains = if rosegold {
-            hints::main_lines(&text)
+            let fingerprint = text_fingerprint(&text);
+            let mut cache = self.main_line_cache.borrow_mut();
+            if let Some((cached, lines)) = cache.get(&path)
+                && *cached == fingerprint
+            {
+                lines.clone()
+            } else {
+                let lines = hints::main_lines(&text);
+                cache.insert(path.clone(), (fingerprint, lines.clone()));
+                lines
+            }
         } else {
             Vec::new()
         };
@@ -8170,6 +8306,39 @@ mod settings_choice_tests {
         assert!(autosave_choice_selected("focus", "focus"));
         assert!(!autosave_choice_selected("delay", "off"));
         assert!(autosave_choice_selected("unknown", "off"));
+    }
+
+    #[test]
+    fn hover_word_range_covers_the_identifier_under_the_pointer() {
+        let source = "fn greet(name: String) {\n    print(name);\n}\n";
+        let greet = source.find("greet").unwrap();
+        assert_eq!(
+            super::identifier_range(source, greet + 2),
+            Some(greet..greet + 5)
+        );
+        assert_eq!(
+            super::identifier_at(source, greet + 2).as_deref(),
+            Some("greet")
+        );
+        let space = source.find("    print").unwrap() + 1;
+        assert_eq!(super::identifier_range(source, space), None);
+        let rope = super::Rope::from_str(source);
+        assert_eq!(
+            super::identifier_range_in_rope(&rope, greet + 2),
+            Some(greet..greet + 5)
+        );
+        assert_eq!(
+            super::text_fingerprint(source),
+            super::text_fingerprint(source)
+        );
+        assert_ne!(
+            super::text_fingerprint(source),
+            super::text_fingerprint("fn other() {}")
+        );
+        assert_eq!(
+            super::rope_fingerprint(&rope),
+            super::rope_fingerprint(&rope)
+        );
     }
 }
 
