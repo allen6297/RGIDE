@@ -47,32 +47,6 @@ pub fn builtin_views() -> &'static [ActivityView] {
     ]
 }
 
-/// Placeholder registry for a later WebAssembly extension API.
-#[derive(Debug, Default)]
-pub struct ExtensionRegistry {
-    pub buttons: Vec<ExtensionButton>,
-    pub languages: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExtensionButton {
-    pub id: String,
-    pub label: String,
-}
-
-impl ExtensionRegistry {
-    pub fn register_button(&mut self, id: impl Into<String>, label: impl Into<String>) {
-        self.buttons.push(ExtensionButton {
-            id: id.into(),
-            label: label.into(),
-        });
-    }
-
-    pub fn register_language(&mut self, id: impl Into<String>) {
-        self.languages.push(id.into());
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -91,14 +65,5 @@ mod tests {
                 "Settings"
             ]
         );
-    }
-
-    #[test]
-    fn registry_accepts_a_future_button_and_language() {
-        let mut registry = ExtensionRegistry::default();
-        registry.register_button("fmt", "Format");
-        registry.register_language("rosegold");
-        assert_eq!(registry.buttons[0].label, "Format");
-        assert_eq!(registry.languages, ["rosegold"]);
     }
 }

@@ -1,4 +1,6 @@
 /target
+extensions/**/target
+extensions/**/Cargo.lock
 .rgide/
 **/*.rs.bk
 .idea

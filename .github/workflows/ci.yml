@@ -48,7 +48,7 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Test
-        run: cargo test --locked --lib --bins
+        run: cargo test --locked --workspace --lib --bins
 
       - name: Build
         run: cargo build --locked --release

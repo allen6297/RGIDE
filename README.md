@@ -7,7 +7,7 @@ Windows is the primary target. Linux and macOS are supported.
 ## Features
 
 - Open a folder and browse an expandable nested file tree
-- Tabs, open/save/save all, new file, dirty `*` indicator
+- Tabs, open/save/save all, new file, dirty `*` indicator. Tabs that share a file name include the parent folder
 - Tab close buttons use a close icon so they are not mistaken for unsaved markers
 - RoseGold syntax highlighting (vendored tree-sitter grammar from RoseGoldRust `890f606`)
 - Faint background tint for each `mod name { ... }` block; blocks with the same name share a color
@@ -51,7 +51,7 @@ Debug starts `rosegold dap` from the configured compiler. Launch sends `program`
 
 The toolbar backend control is a dropdown for Interpreter, LLVM, and Wasm. Interpreter runs `rosegold run <file> [args...]`. LLVM runs `rosegold llvm --run <file> [args...]`. Wasm runs `rosegold web <file> -o <html> --serve` and prints the local URL in the terminal. A compiler that streams `print` shows prompts before `io.read_line`. The native-link path is only a fallback when `llvm --run` fails to start. Collapsed explorer folders stay collapsed across git refreshes, tab switches, and panel toggles. Drag a panel edge to resize it; hiding and showing the panel restores that size.
 
-The Extensions view is a placeholder. Part 2 can register buttons and languages through the same activity list.
+The Extensions view installs a folder that contains `rgide-extension.toml` and a WebAssembly module. You can enable, disable, or remove an extension there. Load errors stay on that extension. Extensions can add commands, toolbar buttons, context menu items, and languages. See [docs/extensions.md](docs/extensions.md). Open `examples/sample/inbox.note` after installing `extensions/sample-hello` to see the Notes language.
 
 ## Windows build and run
 
