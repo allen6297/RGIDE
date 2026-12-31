@@ -30,16 +30,7 @@ impl Tab {
     }
 
     pub fn title(&self) -> String {
-        let name = self
-            .path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("untitled");
-        if self.dirty() {
-            format!("{name}*")
-        } else {
-            name.to_string()
-        }
+        tab_title(&self.path, self.dirty(), None)
     }
 
     pub fn mark_saved(&mut self) {
@@ -136,6 +127,81 @@ impl Workspace {
     pub fn any_dirty(&self) -> bool {
         self.tabs.iter().any(Tab::dirty)
     }
+
+    /// Tab labels. Files that share a name include enough parent folders to tell them apart.
+    pub fn tab_titles(&self) -> Vec<String> {
+        disambiguate_titles(&self.tabs)
+    }
+}
+
+fn file_name(path: &Path) -> &str {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("untitled")
+}
+
+fn tab_title(path: &Path, dirty: bool, label: Option<&str>) -> String {
+    let name = label.unwrap_or_else(|| file_name(path));
+    if dirty {
+        format!("{name}*")
+    } else {
+        name.to_string()
+    }
+}
+
+fn path_suffix(path: &Path, parts: usize) -> String {
+    let mut names: Vec<&str> = path
+        .iter()
+        .filter_map(|part| part.to_str())
+        .filter(|part| !part.is_empty() && *part != "/" && *part != "\\")
+        .collect();
+    if names.is_empty() {
+        return file_name(path).to_string();
+    }
+    let start = names.len().saturating_sub(parts.max(1));
+    names.drain(..start);
+    names.join("/")
+}
+
+/// Give each open tab a label. Shared file names grow a parent folder until they differ.
+pub fn disambiguate_titles(tabs: &[Tab]) -> Vec<String> {
+    let mut parts = vec![1usize; tabs.len()];
+    loop {
+        let labels: Vec<String> = tabs
+            .iter()
+            .zip(parts.iter())
+            .map(|(tab, count)| path_suffix(&tab.path, *count))
+            .collect();
+        let mut changed = false;
+        for ix in 0..tabs.len() {
+            let clash = labels
+                .iter()
+                .enumerate()
+                .any(|(other, label)| other != ix && label == &labels[ix]);
+            if clash {
+                let depth = tabs[ix]
+                    .path
+                    .iter()
+                    .filter(|part| {
+                        part.to_str()
+                            .is_some_and(|text| !text.is_empty() && text != "/" && text != "\\")
+                    })
+                    .count()
+                    .max(1);
+                if parts[ix] < depth {
+                    parts[ix] += 1;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            return tabs
+                .iter()
+                .zip(labels)
+                .map(|(tab, label)| tab_title(&tab.path, tab.dirty(), Some(&label)))
+                .collect();
+        }
+    }
 }
 
 fn same_path(a: &Path, b: &Path) -> bool {
@@ -202,6 +268,16 @@ mod tests {
         assert_eq!(closed, vec![1, 0]);
         assert_eq!(ws.tabs.len(), 1);
         assert_eq!(ws.tabs[0].path, PathBuf::from("/proj/readme.md"));
+    }
+
+    #[test]
+    fn shared_file_names_include_the_parent_folder() {
+        let mut ws = Workspace::default();
+        ws.open_file(PathBuf::from("/proj/src/hello/lib.rg"), "hello".into());
+        ws.open_file(PathBuf::from("/proj/src/math/add/lib.rg"), "add".into());
+        ws.open_file(PathBuf::from("/proj/main.rg"), "main".into());
+        ws.tabs[0].current_text.push('\n');
+        assert_eq!(ws.tab_titles(), ["hello/lib.rg*", "add/lib.rg", "main.rg"]);
     }
 
     #[test]

@@ -2416,10 +2416,12 @@ impl Render for RgideApp {
             run_starting: self.run_starting,
             debugging: self.debug.is_some(),
         });
+        let titles = self.workspace.tab_titles();
         let title = self
             .workspace
-            .active_tab()
-            .map(|tab| format!("RGIDE — {}", tab.title()))
+            .active
+            .and_then(|ix| titles.get(ix))
+            .map(|tab| format!("RGIDE — {tab}"))
             .unwrap_or_else(|| "RGIDE".into());
         let branch = self.git.branch_label();
 
@@ -3269,8 +3271,10 @@ impl RgideApp {
             .border_b_1()
             .border_color(cx.theme().border)
             .overflow_x_hidden();
+        let titles = self.workspace.tab_titles();
         for (ix, tab) in self.workspace.tabs.iter().enumerate() {
             let active = !self.graph_active && self.workspace.active == Some(ix);
+            let title = titles.get(ix).cloned().unwrap_or_else(|| tab.title());
             row = row.child(
                 h_flex()
                     .id(("tab", ix))
@@ -3284,7 +3288,7 @@ impl RgideApp {
                         this.hover(|this| this.bg(cx.theme().accent))
                     })
                     .active(|this| this.opacity(0.8))
-                    .child(div().text_sm().child(tab.title()))
+                    .child(div().text_sm().child(title))
                     .child(
                         Button::new(("close", ix))
                             .ghost()
