@@ -7947,6 +7947,8 @@ pub fn open_main_window(launch: Launch, cx: &mut App) {
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitleBar::title_bar_options()),
+            app_id: Some("rgide".into()),
+            icon: crate::app_icon::window_icon(),
             ..Default::default()
         },
         |window, cx| {

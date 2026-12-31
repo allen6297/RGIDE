@@ -67,6 +67,11 @@ wat = "1"
 
 [build-dependencies]
 cc = "1"
+winresource = "0.1"
+
+[profile.release]
+opt-level = 3
+strip = true
 
 [profile.dev.package]
 gpui = { opt-level = 3 }
