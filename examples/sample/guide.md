@@ -22,3 +22,12 @@ fn main(): Int {
     return 0;
 }
 ```
+
+A second block can run on its own:
+
+```rosegold
+fn main(): Int {
+    print("second RoseGold block");
+    return 0;
+}
+```

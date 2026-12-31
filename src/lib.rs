@@ -23,6 +23,7 @@ pub mod keybindings;
 pub mod languages;
 pub mod launch;
 pub mod lsp;
+pub mod markdown_run;
 pub mod mod_blocks;
 pub mod modgraph;
 pub mod outline;

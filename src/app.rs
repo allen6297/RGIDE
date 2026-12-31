@@ -20,6 +20,7 @@ use crate::image_view::{self, ImageMeta};
 use crate::languages;
 use crate::launch::Launch;
 use crate::lsp::client::{LspClient, diagnostic_char_range};
+use crate::markdown_run::{self, MarkdownBlock};
 use crate::mod_blocks::{self, DEFAULT_PALETTE};
 use crate::modgraph::{self, GRAPH_NODE_HEIGHT, GRAPH_NODE_WIDTH, ModuleGraph};
 use crate::outline::{self, OutlineKind};
@@ -343,6 +344,7 @@ pub struct RgideApp {
     test_report: Option<crate::testrun::TestReport>,
     test_status: String,
     test_supported: bool,
+    markdown_supported: bool,
     repl_session: Option<crate::repl::ReplSession>,
     repl_output: String,
     repl_history: Vec<String>,
@@ -506,6 +508,7 @@ impl RgideApp {
             test_report: None,
             test_status: String::new(),
             test_supported: false,
+            markdown_supported: false,
             repl_session: None,
             repl_output: String::new(),
             repl_history: Vec::new(),
@@ -1291,6 +1294,103 @@ impl RgideApp {
             }
         }
         (Backend::Interpreter, typed, active)
+    }
+
+    fn run_markdown(&mut self, path: PathBuf, block: Option<usize>, cx: &mut Context<Self>) {
+        if self.terminal_running || self.run_starting {
+            self.status = "A program is already running".into();
+            cx.notify();
+            return;
+        }
+        let CompilerLookup::Found(found) = self.compiler.clone() else {
+            self.status = compiler::missing_compiler_message(&self.compiler)
+                .unwrap_or_else(|| "Compiler missing".into());
+            cx.notify();
+            return;
+        };
+        if !self.markdown_supported {
+            self.status = markdown_run::missing_markdown_message();
+            cx.notify();
+            return;
+        }
+        if let Some(ix) = self.tab_index(&path)
+            && self.workspace.tabs[ix].dirty()
+            && !self.save_index(ix, cx)
+        {
+            return;
+        }
+        let blocks = match markdown_run::list_blocks(&found.path, &path) {
+            Ok(blocks) => blocks,
+            Err(err) => {
+                self.status = err;
+                cx.notify();
+                return;
+            }
+        };
+        if let Some(index) = block
+            && !blocks.iter().any(|item| item.index == index)
+        {
+            self.status = format!("Markdown block {index} is no longer in {}", path.display());
+            cx.notify();
+            return;
+        }
+        if block.is_none() && blocks.is_empty() {
+            self.status = "This Markdown file has no rg or rosegold blocks".into();
+            cx.notify();
+            return;
+        }
+        let backend = self
+            .workspace
+            .root
+            .as_ref()
+            .and_then(|_| {
+                self.run_configs
+                    .active_config()
+                    .map(|config| config.backend)
+            })
+            .unwrap_or(Backend::Interpreter);
+        let argv = markdown_run::markdown_run_args(backend, &path, block);
+        let cwd = markdown_run::markdown_cwd(&path, self.workspace.root.as_ref());
+        self.stop_terminal();
+        self.terminal_exit_reported = false;
+        self.show_output = true;
+        self.bottom_tab = BottomTab::Terminal;
+        self.run_starting = true;
+        self.status = "Starting…".into();
+        cx.notify();
+        let compiler = found.path.clone();
+        cx.spawn(async move |this, cx| {
+            let started = cx
+                .background_spawn({
+                    let compiler = compiler.clone();
+                    let argv = argv.clone();
+                    let cwd = cwd.clone();
+                    async move { start_argv_session(&compiler, &argv, &cwd) }
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.run_starting = false;
+                match started {
+                    Ok((session, banner)) => {
+                        this.terminal_output = banner;
+                        this.terminal = Some(session);
+                        this.terminal_running = true;
+                        this.status = "Running…".into();
+                    }
+                    Err(err) => this.status = err,
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn markdown_blocks_for_preview(&self, text: &str) -> Vec<MarkdownBlock> {
+        if !self.markdown_supported {
+            return Vec::new();
+        }
+        markdown_run::local_blocks(text)
     }
 
     fn set_backend(&mut self, backend: Backend, cx: &mut Context<Self>) {
@@ -3655,6 +3755,55 @@ fn node_to_item(
     }
 }
 
+fn markdown_run_button(
+    lang: Option<gpui::SharedString>,
+    span_start: Option<usize>,
+    source: &str,
+    blocks: &[MarkdownBlock],
+    path: PathBuf,
+    entity: WeakEntity<RgideApp>,
+    pane_id: u64,
+) -> AnyElement {
+    let Some(lang) = lang else {
+        return div().into_any_element();
+    };
+    if blocks.is_empty() || !markdown_run::is_rosegold_tag(lang.as_ref()) {
+        return div().into_any_element();
+    }
+    let line = span_start
+        .map(|start| markdown_run::line_of_byte(source, start))
+        .unwrap_or(0);
+    let Some(index) = markdown_run::block_for_line(blocks, line).map(|item| item.index) else {
+        return div().into_any_element();
+    };
+    Button::new(("md-run-block", pane_id * 1000 + index as u64))
+        .ghost()
+        .cursor_pointer()
+        .small()
+        .icon(icons::lucide(LucideIcon::Play))
+        .label("Run")
+        .tooltip("Run this RoseGold block")
+        .on_click(move |_, _, cx| {
+            let path = path.clone();
+            let _ = entity.update(cx, |this, cx| {
+                this.run_markdown(path, Some(index), cx);
+            });
+        })
+        .into_any_element()
+}
+
+/// Start a compiler command and stream it in the output panel.
+fn start_argv_session(
+    compiler: &std::path::Path,
+    argv: &[String],
+    cwd: &std::path::Path,
+) -> Result<(TerminalSession, String), String> {
+    let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let session = TerminalSession::spawn_program(compiler, &refs, Some(cwd))?;
+    let banner = format!("$ {} {}\n", compiler.display(), argv.join(" "));
+    Ok((session, banner))
+}
+
 /// Prefer a native binary so `print` is visible before `io.read_line`.
 /// `rosegold run` keeps stdout in the interpreter until the process exits.
 fn start_run_session(
@@ -5657,6 +5806,31 @@ impl RgideApp {
                         this.preview_to_side(cx);
                     })),
             );
+        if preview_on
+            && self.markdown_supported
+            && pane_active
+                .as_deref()
+                .is_some_and(languages::is_markdown_file)
+        {
+            row = row.child(
+                Button::new(("preview-run-all", pane_id))
+                    .ghost()
+                    .cursor_pointer()
+                    .small()
+                    .icon(icons::lucide(LucideIcon::Play))
+                    .label("Run all")
+                    .tooltip("Run every rg and rosegold block")
+                    .on_click(cx.listener({
+                        let path = pane_active.clone();
+                        move |this, _, _, cx| {
+                            this.layout.focus(pane_id);
+                            if let Some(path) = path.clone() {
+                                this.run_markdown(path, None, cx);
+                            }
+                        }
+                    })),
+            );
+        }
         if pane_active.as_deref().is_some_and(languages::is_html_file) {
             row = row.child(
                 Button::new(("open-browser", pane_id))
@@ -5914,8 +6088,26 @@ impl RgideApp {
                 move |uri| preview::preview_image_source(&document, uri.as_ref())
             })
         } else {
+            let blocks = self.markdown_blocks_for_preview(&text);
+            let source = text.clone();
+            let run_path = path.to_path_buf();
+            let entity = cx.entity().downgrade();
             gpui_component::text::TextView::markdown(("md-preview", pane_id), text)
-                .image_source(move |uri| preview::preview_image_source(&document, uri.as_ref()))
+                .image_source({
+                    let document = document.clone();
+                    move |uri| preview::preview_image_source(&document, uri.as_ref())
+                })
+                .code_block_actions(move |block, _, _| {
+                    markdown_run_button(
+                        block.lang(),
+                        block.span.map(|span| span.start),
+                        &source,
+                        &blocks,
+                        run_path.clone(),
+                        entity.clone(),
+                        pane_id,
+                    )
+                })
         };
         div()
             .id(("preview", pane_id))
@@ -6848,9 +7040,11 @@ impl RgideApp {
         if let CompilerLookup::Found(found) = &self.compiler {
             self.test_supported = crate::testrun::json_supported(&found.path);
             self.repl_supported = crate::repl::repl_supported(&found.path);
+            self.markdown_supported = markdown_run::compiler_supports_markdown(&found.path);
         } else {
             self.test_supported = false;
             self.repl_supported = false;
+            self.markdown_supported = false;
         }
     }
 
