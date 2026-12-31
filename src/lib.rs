@@ -17,6 +17,7 @@ pub mod highlight;
 pub mod hints;
 pub mod icons;
 pub mod ignore;
+pub mod image_view;
 pub mod keybindings;
 pub mod languages;
 pub mod launch;

@@ -16,6 +16,7 @@ use crate::gutter::{self, RowSlot};
 use crate::hints;
 use crate::icons::{self, file_icon};
 use crate::ignore::Ignore;
+use crate::image_view::{self, ImageMeta};
 use crate::languages;
 use crate::launch::Launch;
 use crate::lsp::client::{LspClient, diagnostic_char_range};
@@ -66,7 +67,7 @@ use lsp_types::{
     ShowDocumentParams, TextEdit,
 };
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -355,7 +356,29 @@ pub struct RgideApp {
     autosave_gen: u64,
     session_ready: bool,
     session_saved_at: Instant,
+    image_tabs: HashMap<PathBuf, ImageTab>,
+    svg_as_text: HashSet<PathBuf>,
+    image_checked_at: Instant,
     _subscriptions: Vec<Subscription>,
+}
+
+#[derive(Clone)]
+struct ImageTab {
+    zoom: Option<f32>,
+    pan_x: f32,
+    pan_y: f32,
+    drag: Option<(f32, f32, f32, f32)>,
+    meta: ImageLoad,
+    generation: u64,
+    viewport: (f32, f32),
+    seen_modified: Option<std::time::SystemTime>,
+}
+
+#[derive(Clone)]
+enum ImageLoad {
+    Loading,
+    Ready(ImageMeta),
+    Failed(String),
 }
 
 impl RgideApp {
@@ -496,6 +519,9 @@ impl RgideApp {
             autosave_gen: 0,
             session_ready: false,
             session_saved_at: Instant::now(),
+            image_tabs: HashMap::new(),
+            svg_as_text: HashSet::new(),
+            image_checked_at: Instant::now(),
             _subscriptions: Vec::new(),
         };
 
@@ -862,6 +888,10 @@ impl RgideApp {
             self.save_all_quiet(cx);
         }
         let path = absolutize(path);
+        if self.opens_as_image(&path) {
+            self.open_image_path(path, window, cx);
+            return;
+        }
         let (text, line_ending) = match read_normalized(&path) {
             Ok(loaded) => loaded,
             Err(err) => {
@@ -1046,6 +1076,14 @@ impl RgideApp {
     }
 
     fn save_index(&mut self, ix: usize, cx: &mut Context<Self>) -> bool {
+        if self
+            .workspace
+            .tabs
+            .get(ix)
+            .is_some_and(|tab| self.opens_as_image(&tab.path))
+        {
+            return true;
+        }
         let Some(editor) = self.editors.get(ix) else {
             return false;
         };
@@ -1686,6 +1724,7 @@ impl RgideApp {
     }
 
     fn poll_background(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reload_changed_images(cx);
         if let Some(session) = &self.terminal {
             let mut disconnected = false;
             loop {
@@ -2120,6 +2159,7 @@ impl RgideApp {
             if ix < self.chrome.len() {
                 self.chrome.remove(ix);
             }
+            self.image_tabs.remove(path);
         }
         self.sync_active_from_layout();
         self.save_layout();
@@ -2163,6 +2203,10 @@ impl RgideApp {
     fn open_document(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let path = absolutize(path);
         if self.tab_index(&path).is_some() {
+            return;
+        }
+        if self.opens_as_image(&path) {
+            self.open_image_document(path, window, cx);
             return;
         }
         let Ok((text, line_ending)) = read_normalized(&path) else {
@@ -3416,6 +3460,7 @@ fn explorer_menu(
 ) -> PopupMenu {
     let path = PathBuf::from(&id);
     let rg = !folder && file_tree::is_rosegold_file(&path);
+    let svg = !folder && image_view::is_svg_path(&path);
     let mut menu = menu
         .item(
             PopupMenuItem::new("Open")
@@ -3500,6 +3545,21 @@ fn explorer_menu(
                     }
                 }),
         );
+    if svg {
+        menu = menu.item(
+            PopupMenuItem::new("Open as text")
+                .icon(icons::lucide(LucideIcon::FileText))
+                .on_click({
+                    let view = view.clone();
+                    let path = path.clone();
+                    move |_, window, cx| {
+                        view.update(cx, |this, cx| {
+                            this.open_svg_as_text(path.clone(), window, cx);
+                        });
+                    }
+                }),
+        );
+    }
     if rg {
         menu = menu
             .item(
@@ -3990,7 +4050,7 @@ impl Render for RgideApp {
                             .when(!self.blame_text.is_empty(), |this| {
                                 this.child(div().text_xs().child(self.blame_text.clone()))
                             })
-                            .child(div().text_xs().child(self.cursor_label(cx))),
+                            .child(div().text_xs().child(self.image_status_label(cx))),
                     ),
             )
     }
@@ -4058,6 +4118,17 @@ impl RgideApp {
             cx.stop_propagation();
         } else if ctrl && key == "." {
             self.quick_fix(window, cx);
+            cx.stop_propagation();
+        } else if self.active_image_path().is_some()
+            && matches!(key, "=" | "+" | "-" | "0" | "equal" | "plus" | "minus")
+        {
+            if key == "-" || key == "minus" {
+                self.zoom_active_image(false, cx);
+            } else if key == "0" {
+                self.set_active_image_zoom(Some(1.0), cx);
+            } else {
+                self.zoom_active_image(true, cx);
+            }
             cx.stop_propagation();
         }
     }
@@ -5788,6 +5859,9 @@ impl RgideApp {
                 .child("Open a folder or a .rg file")
                 .into_any_element();
         };
+        if self.opens_as_image(&path) {
+            return self.render_image_viewer(pane_id, &path, cx);
+        }
         if pane.preview && languages::is_preview_file(&path) {
             return self.render_preview(pane_id, &path, cx);
         }
@@ -5802,14 +5876,13 @@ impl RgideApp {
             .unwrap_or_default();
         let document = path.to_path_buf();
         let view = if languages::is_html_file(path) {
-            gpui_component::text::TextView::html(("html-preview", pane_id), text)
+            gpui_component::text::TextView::html(("html-preview", pane_id), text).image_source({
+                let document = document.clone();
+                move |uri| preview::preview_image_source(&document, uri.as_ref())
+            })
         } else {
-            gpui_component::text::TextView::markdown(("md-preview", pane_id), text).image_source(
-                move |uri| {
-                    let resolved = preview::resolve_relative(&document, uri.as_ref());
-                    gpui::ImageSource::from(resolved)
-                },
-            )
+            gpui_component::text::TextView::markdown(("md-preview", pane_id), text)
+                .image_source(move |uri| preview::preview_image_source(&document, uri.as_ref()))
         };
         div()
             .id(("preview", pane_id))
@@ -7853,5 +7926,469 @@ mod settings_choice_tests {
         assert!(autosave_choice_selected("focus", "focus"));
         assert!(!autosave_choice_selected("delay", "off"));
         assert!(autosave_choice_selected("unknown", "off"));
+    }
+}
+
+impl RgideApp {
+    fn opens_as_image(&self, path: &Path) -> bool {
+        image_view::is_image_path(path) && !self.svg_as_text.contains(path)
+    }
+
+    fn active_image_path(&self) -> Option<PathBuf> {
+        let path = self.workspace.active_tab()?.path.clone();
+        self.opens_as_image(&path).then_some(path)
+    }
+
+    fn open_image_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if self.workspace.root.is_none()
+            && let Some(parent) = path.parent()
+        {
+            self.open_folder_path(parent.to_path_buf(), window, cx);
+        }
+        self.open_image_document(path.clone(), window, cx);
+        if let Some(ix) = self.tab_index(&path) {
+            self.workspace.active = Some(ix);
+            self.layout.open_in_focused(path.clone());
+        }
+        self.graph_active = false;
+        self.settings_active = false;
+        self.remember_recent(path);
+        self.save_layout();
+        cx.notify();
+    }
+
+    fn open_image_document(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tab_index(&path).is_some() {
+            self.start_image_probe(path, cx);
+            return;
+        }
+        let ix = self.workspace.open_file_with_ending(
+            path.clone(),
+            String::new(),
+            crate::text::LineEnding::Lf,
+        );
+        if ix >= self.editors.len() {
+            let editor = self.make_editor(path.clone(), String::new(), window, cx);
+            self.editors.push(editor);
+        }
+        self.image_tabs.entry(path.clone()).or_insert(ImageTab {
+            zoom: None,
+            pan_x: 0.0,
+            pan_y: 0.0,
+            drag: None,
+            meta: ImageLoad::Loading,
+            generation: 0,
+            viewport: (0.0, 0.0),
+            seen_modified: None,
+        });
+        self.start_image_probe(path, cx);
+    }
+
+    fn start_image_probe(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let modified = std::fs::metadata(&path)
+            .ok()
+            .and_then(|meta| meta.modified().ok());
+        if let Some(tab) = self.image_tabs.get_mut(&path) {
+            tab.meta = ImageLoad::Loading;
+            tab.seen_modified = modified;
+        }
+        cx.spawn(async move |this, cx| {
+            let probe_path = path.clone();
+            let result = cx
+                .background_spawn(async move { image_view::probe(&probe_path) })
+                .await;
+            this.update(cx, |this, cx| {
+                if let Some(tab) = this.image_tabs.get_mut(&path) {
+                    tab.meta = match result {
+                        Ok(meta) => ImageLoad::Ready(meta),
+                        Err(err) => ImageLoad::Failed(err),
+                    };
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn reload_changed_images(&mut self, cx: &mut Context<Self>) {
+        if self.image_checked_at.elapsed() < Duration::from_millis(800) {
+            return;
+        }
+        self.image_checked_at = Instant::now();
+        let paths: Vec<PathBuf> = self.image_tabs.keys().cloned().collect();
+        for path in paths {
+            let modified = std::fs::metadata(&path)
+                .ok()
+                .and_then(|meta| meta.modified().ok());
+            let previous = self.image_tabs.get(&path).and_then(|tab| tab.seen_modified);
+            let loading = self
+                .image_tabs
+                .get(&path)
+                .is_some_and(|tab| matches!(tab.meta, ImageLoad::Loading));
+            if !loading && modified != previous {
+                gpui::ImageSource::from(path.clone()).remove_asset(cx);
+                if let Some(tab) = self.image_tabs.get_mut(&path) {
+                    tab.generation = tab.generation.wrapping_add(1);
+                }
+                self.start_image_probe(path, cx);
+            }
+        }
+    }
+
+    fn image_status_label(&self, cx: &App) -> String {
+        let Some(path) = self.active_image_path() else {
+            return self.cursor_label(cx);
+        };
+        let Some(tab) = self.image_tabs.get(&path) else {
+            return "Image".into();
+        };
+        match &tab.meta {
+            ImageLoad::Loading => "Loading image…".into(),
+            ImageLoad::Failed(err) => err.clone(),
+            ImageLoad::Ready(meta) => {
+                let zoom = match tab.zoom {
+                    None => {
+                        let scale = image_view::fit_scale(
+                            meta.width,
+                            meta.height,
+                            tab.viewport.0,
+                            tab.viewport.1,
+                        );
+                        format!("Fit ({:.0}%)", scale * 100.0)
+                    }
+                    Some(scale) => format!("{:.0}%", scale * 100.0),
+                };
+                format!(
+                    "{}×{}  {}  {zoom}",
+                    meta.width,
+                    meta.height,
+                    image_view::format_bytes(meta.bytes)
+                )
+            }
+        }
+    }
+
+    fn zoom_active_image(&mut self, zoom_in: bool, cx: &mut Context<Self>) {
+        let Some(path) = self.active_image_path() else {
+            return;
+        };
+        self.zoom_image(&path, zoom_in, cx);
+    }
+
+    fn set_active_image_zoom(&mut self, zoom: Option<f32>, cx: &mut Context<Self>) {
+        let Some(path) = self.active_image_path() else {
+            return;
+        };
+        if let Some(tab) = self.image_tabs.get_mut(&path) {
+            tab.zoom = zoom;
+            tab.pan_x = 0.0;
+            tab.pan_y = 0.0;
+        }
+        cx.notify();
+    }
+
+    fn zoom_image(&mut self, path: &Path, zoom_in: bool, cx: &mut Context<Self>) {
+        let Some(tab) = self.image_tabs.get(path) else {
+            return;
+        };
+        let fit = match &tab.meta {
+            ImageLoad::Ready(meta) => {
+                image_view::fit_scale(meta.width, meta.height, tab.viewport.0, tab.viewport.1)
+            }
+            _ => 1.0,
+        };
+        let next = if zoom_in {
+            image_view::zoom_in(tab.zoom, fit)
+        } else {
+            image_view::zoom_out(tab.zoom, fit)
+        };
+        if let Some(tab) = self.image_tabs.get_mut(path) {
+            tab.zoom = next;
+        }
+        cx.notify();
+    }
+
+    fn open_svg_as_text(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.svg_as_text.insert(path.clone());
+        self.image_tabs.remove(&path);
+        if let Some(ix) = self.tab_index(&path) {
+            if let Ok((text, ending)) = read_normalized(&path) {
+                if let Some(editor) = self.editors.get(ix).cloned() {
+                    editor.update(cx, |state, cx| {
+                        state.set_value(text.clone(), window, cx);
+                    });
+                }
+                if let Some(tab) = self.workspace.tabs.get_mut(ix) {
+                    tab.saved_text = text.clone();
+                    tab.current_text = text;
+                    tab.line_ending = ending;
+                }
+            }
+        } else {
+            self.open_path(path, window, cx);
+            return;
+        }
+        cx.notify();
+    }
+
+    fn render_image_viewer(&self, pane_id: u64, path: &Path, cx: &mut Context<Self>) -> AnyElement {
+        let tab = self.image_tabs.get(path).cloned().unwrap_or(ImageTab {
+            zoom: None,
+            pan_x: 0.0,
+            pan_y: 0.0,
+            drag: None,
+            meta: ImageLoad::Loading,
+            generation: 0,
+            viewport: (0.0, 0.0),
+            seen_modified: None,
+        });
+        let path_buf = path.to_path_buf();
+        let svg = image_view::is_svg_path(path);
+        let toolbar = h_flex()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .child(
+                Button::new(("image-zoom-out", pane_id))
+                    .ghost()
+                    .small()
+                    .label("−")
+                    .tooltip("Zoom out")
+                    .on_click({
+                        let path = path_buf.clone();
+                        cx.listener(move |this, _, _, cx| this.zoom_image(&path, false, cx))
+                    }),
+            )
+            .child(
+                Button::new(("image-zoom-100", pane_id))
+                    .ghost()
+                    .small()
+                    .label("100%")
+                    .tooltip("Actual size")
+                    .on_click({
+                        let path = path_buf.clone();
+                        cx.listener(move |this, _, _, cx| {
+                            if let Some(tab) = this.image_tabs.get_mut(&path) {
+                                tab.zoom = Some(1.0);
+                                tab.pan_x = 0.0;
+                                tab.pan_y = 0.0;
+                            }
+                            cx.notify();
+                        })
+                    }),
+            )
+            .child(
+                Button::new(("image-zoom-in", pane_id))
+                    .ghost()
+                    .small()
+                    .label("+")
+                    .tooltip("Zoom in")
+                    .on_click({
+                        let path = path_buf.clone();
+                        cx.listener(move |this, _, _, cx| this.zoom_image(&path, true, cx))
+                    }),
+            )
+            .child(
+                Button::new(("image-zoom-fit", pane_id))
+                    .ghost()
+                    .small()
+                    .label("Fit")
+                    .tooltip("Fit to window")
+                    .on_click({
+                        let path = path_buf.clone();
+                        cx.listener(move |this, _, _, cx| {
+                            if let Some(tab) = this.image_tabs.get_mut(&path) {
+                                tab.zoom = None;
+                                tab.pan_x = 0.0;
+                                tab.pan_y = 0.0;
+                            }
+                            cx.notify();
+                        })
+                    }),
+            )
+            .when(svg, |this| {
+                this.child(
+                    Button::new(("image-open-text", pane_id))
+                        .ghost()
+                        .small()
+                        .label("Open as text")
+                        .tooltip("Open this SVG in the text editor")
+                        .on_click({
+                            let path = path_buf.clone();
+                            cx.listener(move |this, _, window, cx| {
+                                this.open_svg_as_text(path.clone(), window, cx)
+                            })
+                        }),
+                )
+            });
+
+        let body = match &tab.meta {
+            ImageLoad::Loading => div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child("Loading image…")
+                .into_any_element(),
+            ImageLoad::Failed(err) => div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p_4()
+                .child(format!("Could not show this image. {err}"))
+                .into_any_element(),
+            ImageLoad::Ready(meta) => {
+                let scale = tab.zoom.unwrap_or_else(|| {
+                    image_view::fit_scale(meta.width, meta.height, tab.viewport.0, tab.viewport.1)
+                });
+                let width = meta.width as f32 * scale;
+                let height = meta.height as f32 * scale;
+                let generation = tab.generation;
+                let view_w = tab.viewport.0;
+                let view_h = tab.viewport.1;
+                let pan_x = if tab.zoom.is_none() {
+                    ((view_w - width) / 2.0).max(0.0)
+                } else {
+                    tab.pan_x
+                };
+                let pan_y = if tab.zoom.is_none() {
+                    ((view_h - height) / 2.0).max(0.0)
+                } else {
+                    tab.pan_y
+                };
+                let path_for_view = path_buf.clone();
+                let view = cx.entity();
+                div()
+                    .id(("image-stage", pane_id))
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_hidden()
+                    .relative()
+                    .child(
+                        canvas(move |bounds, _, _| bounds, {
+                            let path = path_for_view.clone();
+                            move |bounds, _, window, cx| {
+                                let next =
+                                    (bounds.size.width.as_f32(), bounds.size.height.as_f32());
+                                view.update(cx, |this, cx| {
+                                    if let Some(tab) = this.image_tabs.get_mut(&path)
+                                        && tab.viewport != next
+                                    {
+                                        tab.viewport = next;
+                                        cx.notify();
+                                    }
+                                });
+                                let cell = 8.0;
+                                let cols = (bounds.size.width.as_f32() / cell).ceil() as i32;
+                                let rows = (bounds.size.height.as_f32() / cell).ceil() as i32;
+                                for row in 0..rows {
+                                    for col in 0..cols {
+                                        if (row + col) % 2 == 0 {
+                                            continue;
+                                        }
+                                        let mut quad = gpui::FillOptions::default();
+                                        let _ = &mut quad;
+                                        window.paint_quad(fill(
+                                            Bounds {
+                                                origin: bounds.origin
+                                                    + point(
+                                                        px(col as f32 * cell),
+                                                        px(row as f32 * cell),
+                                                    ),
+                                                size: size(px(cell), px(cell)),
+                                            },
+                                            rgb(0xd4d4d8),
+                                        ));
+                                    }
+                                }
+                            }
+                        })
+                        .absolute()
+                        .size_full(),
+                    )
+                    .child(
+                        div().absolute().left(px(pan_x)).top(px(pan_y)).child(
+                            img(path_buf.clone())
+                                .id(("image-pixels", pane_id.wrapping_add(generation)))
+                                .w(px(width))
+                                .h(px(height))
+                                .with_fallback(|| {
+                                    div()
+                                        .child("Could not decode this image.")
+                                        .into_any_element()
+                                }),
+                        ),
+                    )
+                    .on_scroll({
+                        let path = path_buf.clone();
+                        cx.listener(move |this, event: &ScrollEvent, _, cx| {
+                            let delta = event.delta.pixel_delta(px(16.));
+                            if event.modifiers.control || event.modifiers.platform {
+                                this.zoom_image(&path, delta.y.as_f32() > 0.0, cx);
+                            } else if let Some(tab) = this.image_tabs.get_mut(&path)
+                                && tab.zoom.is_some()
+                            {
+                                tab.pan_x += delta.x.as_f32();
+                                tab.pan_y += delta.y.as_f32();
+                                cx.notify();
+                            }
+                        })
+                    })
+                    .on_mouse_down(MouseButton::Left, {
+                        let path = path_buf.clone();
+                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                            this.layout.focus(pane_id);
+                            this.sync_active_from_layout();
+                            if let Some(tab) = this.image_tabs.get_mut(&path) {
+                                tab.drag = Some((
+                                    event.position.x.as_f32(),
+                                    event.position.y.as_f32(),
+                                    tab.pan_x,
+                                    tab.pan_y,
+                                ));
+                            }
+                            cx.notify();
+                        })
+                    })
+                    .on_mouse_move({
+                        let path = path_buf.clone();
+                        cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                            let Some(tab) = this.image_tabs.get_mut(&path) else {
+                                return;
+                            };
+                            let Some((x, y, pan_x, pan_y)) = tab.drag else {
+                                return;
+                            };
+                            if tab.zoom.is_none() {
+                                return;
+                            }
+                            tab.pan_x = pan_x + event.position.x.as_f32() - x;
+                            tab.pan_y = pan_y + event.position.y.as_f32() - y;
+                            cx.notify();
+                        })
+                    })
+                    .on_mouse_up(MouseButton::Left, {
+                        let path = path_buf.clone();
+                        cx.listener(move |this, _, _, cx| {
+                            if let Some(tab) = this.image_tabs.get_mut(&path) {
+                                tab.drag = None;
+                            }
+                            cx.notify();
+                        })
+                    })
+                    .into_any_element()
+            }
+        };
+
+        // Record the stage size on the next frame through a canvas sibling.
+        v_flex()
+            .size_full()
+            .min_h(px(0.))
+            .bg(cx.theme().background)
+            .child(toolbar)
+            .child(body)
+            .into_any_element()
     }
 }

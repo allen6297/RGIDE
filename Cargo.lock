@@ -5161,6 +5161,7 @@ dependencies = [
  "gpui-icons",
  "gpui-kit-assets",
  "gpui_platform",
+ "image",
  "lsp-types",
  "portable-pty",
  "regex",
