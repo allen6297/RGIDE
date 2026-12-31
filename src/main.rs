@@ -46,6 +46,12 @@ fn main() {
                 KeyBinding::new("ctrl-q", app::Quit, None),
                 KeyBinding::new("cmd-q", app::Quit, None),
                 KeyBinding::new("f12", gpui_component::input::GoToDefinition, Some("Input")),
+                KeyBinding::new("ctrl-\\", app::SplitRight, None),
+                KeyBinding::new("cmd-\\", app::SplitRight, None),
+                KeyBinding::new("ctrl-shift-\\", app::SplitDown, None),
+                KeyBinding::new("cmd-shift-\\", app::SplitDown, None),
+                KeyBinding::new("ctrl-shift-backslash", app::SplitDown, None),
+                KeyBinding::new("cmd-shift-backslash", app::SplitDown, None),
             ]);
 
             cx.on_action(|_: &app::Quit, cx| cx.quit());

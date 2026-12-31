@@ -12,5 +12,9 @@ pub fn register_rosegold() {
         "",
         "",
     );
-    LanguageRegistry::singleton().register(LANGUAGE_NAME, &config);
+    let registry = LanguageRegistry::singleton();
+    registry.register(LANGUAGE_NAME, &config);
+    // Markdown fences use ```rg. Register the same grammar under that name.
+    let alias = LanguageConfig::new("rg", grammar::language(), vec![], HIGHLIGHTS_QUERY, "", "");
+    registry.register("rg", &alias);
 }

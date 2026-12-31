@@ -1,0 +1,23 @@
+# RoseGold guide
+
+A short Markdown sample for the RGIDE preview.
+
+## Lists
+
+- Headings, lists, and **emphasis**
+- Links such as [RoseGold](https://github.com/allen6297/RoseGoldRust)
+- A relative image: ![mark](mark.png)
+
+> Blockquotes stay in the preview.
+
+| Name | Role |
+| --- | --- |
+| util | helpers |
+| math | numbers |
+
+```rg
+fn main(): Int {
+    print("hello from a RoseGold block");
+    return 0;
+}
+```

@@ -32,7 +32,7 @@ line_comment = "#"
 engine = "rules"
 ```
 
-`engine = "rules"` highlights comments, strings, numbers, and the listed keywords. `engine = "ffi"` is accepted and reserved for a later native highlighter; those files open as plain text for now.
+`engine = "rules"` highlights comments, strings, numbers, and the listed keywords. `engine = "ffi"` uses a native grammar when the id or an extension is C, C++, Rust, Lua, Markdown, or HTML. Other FFI languages use a built-in C-like lexer. The editor does not download grammars.
 
 ## Rust crate
 

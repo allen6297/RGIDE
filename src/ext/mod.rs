@@ -67,7 +67,15 @@ impl ExtensionCatalog {
     }
 
     pub fn language_for_path(&self, path: &Path) -> Option<String> {
-        language::language_for_path(path, &self.languages())
+        let languages = self.languages();
+        let ext = path.extension()?.to_str()?;
+        languages.iter().find_map(|language| {
+            language
+                .extensions
+                .iter()
+                .any(|item| item.eq_ignore_ascii_case(ext))
+                .then(|| language::editor_language_name(language))
+        })
     }
 
     pub fn run_command(

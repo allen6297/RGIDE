@@ -30,7 +30,15 @@ gpui_platform = { version = "=0.3.0", default-features = false, features = [
     "wayland",
     "x11",
 ] }
-gpui-component = { version = "=1.2.0", features = ["tree-sitter"] }
+gpui-component = { version = "=1.2.0", features = [
+    "tree-sitter",
+    "tree-sitter-c",
+    "tree-sitter-cpp",
+    "tree-sitter-html",
+    "tree-sitter-lua",
+    "tree-sitter-markdown",
+    "tree-sitter-rust",
+] }
 gpui-kit-assets = { version = "=1.2.0", default-features = false, features = [
     "gpui-pre",
     "bundled",
