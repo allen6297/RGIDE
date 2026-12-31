@@ -14,6 +14,7 @@ use crate::fuzzy;
 use crate::git::{self, FileStatus, GutterMark, RepoState};
 use crate::gutter::{self, RowSlot};
 use crate::hints;
+use crate::icons::{self, file_icon};
 use crate::ignore::Ignore;
 use crate::languages;
 use crate::launch::Launch;
@@ -57,7 +58,8 @@ use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::status_bar::StatusBar;
 use gpui_component::switch::Switch;
 use gpui_component::tree::{TreeEvent, TreeItem, TreeState, tree};
-use gpui_component::{ActiveTheme, IconName, Root, Sizable, TitleBar, h_flex, v_flex};
+use gpui_component::{ActiveTheme, Root, Sizable, TitleBar, h_flex, v_flex};
+use gpui_icons::LucideIcon;
 use lsp_types::InlayHint;
 use lsp_types::{
     CodeAction, CompletionContext, CompletionResponse, Hover, LocationLink, PrepareRenameResponse,
@@ -3236,35 +3238,55 @@ fn editor_menu(
     {
         menu_line.set(Some(row));
         return menu
-            .menu("Toggle Breakpoint", Box::new(ToggleBreakpoint))
-            .menu("Set Condition", Box::new(SetBreakpointCondition))
-            .menu("Clear All Breakpoints", Box::new(ClearBreakpoints));
+            .menu_with_icon(
+                "Toggle Breakpoint",
+                icons::lucide(LucideIcon::CircleDot),
+                Box::new(ToggleBreakpoint),
+            )
+            .menu_with_icon(
+                "Set Condition",
+                icons::lucide(LucideIcon::Pencil),
+                Box::new(SetBreakpointCondition),
+            )
+            .menu_with_icon(
+                "Clear All Breakpoints",
+                icons::lucide(LucideIcon::Ban),
+                Box::new(ClearBreakpoints),
+            );
     }
     let caps = state.context_menu_capabilities();
     let editable = caps.is_editable();
     menu = menu
-        .menu_with_disabled(
+        .menu_with_icon_disabled(
             "Cut",
+            icons::lucide(LucideIcon::Scissors),
             !(editable && caps.is_copyable()),
             Box::new(gpui_component::input::Cut),
         )
-        .menu_with_disabled(
+        .menu_with_icon_disabled(
             "Copy",
+            icons::lucide(LucideIcon::Copy),
             !caps.is_copyable(),
             Box::new(gpui_component::input::Copy),
         )
-        .menu_with_disabled("Paste", !editable, Box::new(gpui_component::input::Paste))
-        .menu_with_disabled(
+        .menu_with_icon_disabled(
+            "Paste",
+            icons::lucide(LucideIcon::ClipboardPaste),
+            !editable,
+            Box::new(gpui_component::input::Paste),
+        )
+        .menu_with_icon_disabled(
             "Go to Definition",
+            icons::lucide(LucideIcon::Search),
             !caps.has_definition(),
             Box::new(gpui_component::input::GoToDefinition),
         );
     if rosegold {
         menu = menu
             .separator()
-            .menu("Format", Box::new(Format))
-            .menu("Run", Box::new(Run))
-            .menu("Debug", Box::new(Debug));
+            .menu_with_icon("Format", icons::lucide(LucideIcon::Check), Box::new(Format))
+            .menu_with_icon("Run", icons::lucide(LucideIcon::Play), Box::new(Run))
+            .menu_with_icon("Debug", icons::lucide(LucideIcon::Bug), Box::new(Debug));
     }
     if !extension_items.is_empty() {
         menu = menu.separator();
@@ -3296,61 +3318,93 @@ fn tab_menu(
             });
         }));
     }
-    menu.item(PopupMenuItem::new("Split Right").on_click({
-        let view = view.clone();
-        move |_, _, cx| {
-            view.update(cx, |this, cx| this.split_editor(Axis::Right, cx));
-        }
-    }))
-    .item(PopupMenuItem::new("Split Down").on_click({
-        let view = view.clone();
-        move |_, _, cx| {
-            view.update(cx, |this, cx| this.split_editor(Axis::Down, cx));
-        }
-    }))
-    .item(PopupMenuItem::new("Preview").on_click({
-        let view = view.clone();
-        move |_, _, cx| {
-            view.update(cx, |this, cx| this.toggle_preview(cx));
-        }
-    }))
-    .item(PopupMenuItem::new("Open Preview to the Side").on_click({
-        let view = view.clone();
-        move |_, _, cx| {
-            view.update(cx, |this, cx| this.preview_to_side(cx));
-        }
-    }))
-    .item(PopupMenuItem::new("Close").on_click({
-        let view = view.clone();
-        let path = path.clone();
-        move |_, _, cx| {
-            view.update(cx, |this, cx| {
-                this.layout.focus(pane);
-                this.close_tab_in_pane(pane, &path, cx);
-            });
-        }
-    }))
-    .item(PopupMenuItem::new("Close Others").on_click({
-        let view = view.clone();
-        move |_, _, cx| {
-            view.update(cx, |this, cx| {
-                this.layout.focus(pane);
-                this.close_other_tabs(ix, cx);
-            });
-        }
-    }))
-    .item(PopupMenuItem::new("Close All").on_click({
-        let view = view.clone();
-        move |_, _, cx| {
-            view.update(cx, |this, cx| {
-                this.layout.focus(pane);
-                this.close_all_tabs(cx);
-            });
-        }
-    }))
-    .item(PopupMenuItem::new("Copy Path").on_click(move |_, _, cx| {
-        cx.write_to_clipboard(ClipboardItem::new_string(path.display().to_string()));
-    }))
+    menu.item(
+        PopupMenuItem::new("Split Right")
+            .icon(icons::lucide(LucideIcon::Columns2))
+            .on_click({
+                let view = view.clone();
+                move |_, _, cx| {
+                    view.update(cx, |this, cx| this.split_editor(Axis::Right, cx));
+                }
+            }),
+    )
+    .item(
+        PopupMenuItem::new("Split Down")
+            .icon(icons::lucide(LucideIcon::Rows2))
+            .on_click({
+                let view = view.clone();
+                move |_, _, cx| {
+                    view.update(cx, |this, cx| this.split_editor(Axis::Down, cx));
+                }
+            }),
+    )
+    .item(
+        PopupMenuItem::new("Preview")
+            .icon(icons::lucide(LucideIcon::Eye))
+            .on_click({
+                let view = view.clone();
+                move |_, _, cx| {
+                    view.update(cx, |this, cx| this.toggle_preview(cx));
+                }
+            }),
+    )
+    .item(
+        PopupMenuItem::new("Open Preview to the Side")
+            .icon(icons::lucide(LucideIcon::PanelRight))
+            .on_click({
+                let view = view.clone();
+                move |_, _, cx| {
+                    view.update(cx, |this, cx| this.preview_to_side(cx));
+                }
+            }),
+    )
+    .item(
+        PopupMenuItem::new("Close")
+            .icon(icons::lucide(LucideIcon::X))
+            .on_click({
+                let view = view.clone();
+                let path = path.clone();
+                move |_, _, cx| {
+                    view.update(cx, |this, cx| {
+                        this.layout.focus(pane);
+                        this.close_tab_in_pane(pane, &path, cx);
+                    });
+                }
+            }),
+    )
+    .item(
+        PopupMenuItem::new("Close Others")
+            .icon(icons::lucide(LucideIcon::X))
+            .on_click({
+                let view = view.clone();
+                move |_, _, cx| {
+                    view.update(cx, |this, cx| {
+                        this.layout.focus(pane);
+                        this.close_other_tabs(ix, cx);
+                    });
+                }
+            }),
+    )
+    .item(
+        PopupMenuItem::new("Close All")
+            .icon(icons::lucide(LucideIcon::X))
+            .on_click({
+                let view = view.clone();
+                move |_, _, cx| {
+                    view.update(cx, |this, cx| {
+                        this.layout.focus(pane);
+                        this.close_all_tabs(cx);
+                    });
+                }
+            }),
+    )
+    .item(
+        PopupMenuItem::new("Copy Path")
+            .icon(icons::lucide(LucideIcon::Copy))
+            .on_click(move |_, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(path.display().to_string()));
+            }),
+    )
 }
 
 fn explorer_menu(
@@ -3363,80 +3417,118 @@ fn explorer_menu(
     let path = PathBuf::from(&id);
     let rg = !folder && file_tree::is_rosegold_file(&path);
     let mut menu = menu
-        .item(PopupMenuItem::new("Open").on_click({
-            let view = view.clone();
-            let path = path.clone();
-            move |_, window, cx| {
-                view.update(cx, |this, cx| {
-                    this.open_explorer_item(path.clone(), window, cx)
-                });
-            }
-        }))
-        .item(PopupMenuItem::new("New File").on_click({
-            let view = view.clone();
-            let path = path.clone();
-            move |_, window, cx| {
-                view.update(cx, |this, cx| {
-                    this.prompt_new_entry(path.clone(), false, window, cx)
-                });
-            }
-        }))
-        .item(PopupMenuItem::new("New Folder").on_click({
-            let view = view.clone();
-            let path = path.clone();
-            move |_, window, cx| {
-                view.update(cx, |this, cx| {
-                    this.prompt_new_entry(path.clone(), true, window, cx)
-                });
-            }
-        }))
-        .item(PopupMenuItem::new("Rename").on_click({
-            let view = view.clone();
-            let path = path.clone();
-            move |_, window, cx| {
-                view.update(cx, |this, cx| this.prompt_rename(path.clone(), window, cx));
-            }
-        }))
-        .item(PopupMenuItem::new("Delete").on_click({
-            let view = view.clone();
-            let path = path.clone();
-            move |_, window, cx| {
-                view.update(cx, |this, cx| this.confirm_delete(path.clone(), window, cx));
-            }
-        }))
-        .item(PopupMenuItem::new("Copy Path").on_click({
-            let path = path.clone();
-            move |_, _, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(path.display().to_string()));
-            }
-        }))
-        .item(PopupMenuItem::new("Reveal in File Manager").on_click({
-            let path = path.clone();
-            move |_, _, cx| {
-                cx.reveal_path(&path);
-            }
-        }));
+        .item(
+            PopupMenuItem::new("Open")
+                .icon(icons::lucide(LucideIcon::File))
+                .on_click({
+                    let view = view.clone();
+                    let path = path.clone();
+                    move |_, window, cx| {
+                        view.update(cx, |this, cx| {
+                            this.open_explorer_item(path.clone(), window, cx)
+                        });
+                    }
+                }),
+        )
+        .item(
+            PopupMenuItem::new("New File")
+                .icon(icons::lucide(LucideIcon::FilePlus))
+                .on_click({
+                    let view = view.clone();
+                    let path = path.clone();
+                    move |_, window, cx| {
+                        view.update(cx, |this, cx| {
+                            this.prompt_new_entry(path.clone(), false, window, cx)
+                        });
+                    }
+                }),
+        )
+        .item(
+            PopupMenuItem::new("New Folder")
+                .icon(icons::lucide(LucideIcon::FolderPlus))
+                .on_click({
+                    let view = view.clone();
+                    let path = path.clone();
+                    move |_, window, cx| {
+                        view.update(cx, |this, cx| {
+                            this.prompt_new_entry(path.clone(), true, window, cx)
+                        });
+                    }
+                }),
+        )
+        .item(
+            PopupMenuItem::new("Rename")
+                .icon(icons::lucide(LucideIcon::Pencil))
+                .on_click({
+                    let view = view.clone();
+                    let path = path.clone();
+                    move |_, window, cx| {
+                        view.update(cx, |this, cx| this.prompt_rename(path.clone(), window, cx));
+                    }
+                }),
+        )
+        .item(
+            PopupMenuItem::new("Delete")
+                .icon(icons::lucide(LucideIcon::Trash2))
+                .on_click({
+                    let view = view.clone();
+                    let path = path.clone();
+                    move |_, window, cx| {
+                        view.update(cx, |this, cx| this.confirm_delete(path.clone(), window, cx));
+                    }
+                }),
+        )
+        .item(
+            PopupMenuItem::new("Copy Path")
+                .icon(icons::lucide(LucideIcon::Copy))
+                .on_click({
+                    let path = path.clone();
+                    move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(
+                            path.display().to_string(),
+                        ));
+                    }
+                }),
+        )
+        .item(
+            PopupMenuItem::new("Reveal in File Manager")
+                .icon(icons::lucide(LucideIcon::FolderOpen))
+                .on_click({
+                    let path = path.clone();
+                    move |_, _, cx| {
+                        cx.reveal_path(&path);
+                    }
+                }),
+        );
     if rg {
         menu = menu
-            .item(PopupMenuItem::new("Run").on_click({
-                let view = view.clone();
-                let path = path.clone();
-                move |_, window, cx| {
-                    view.update(cx, |this, cx| {
-                        this.open_path(path.clone(), window, cx);
-                        this.run_active(cx);
-                    });
-                }
-            }))
-            .item(PopupMenuItem::new("Debug").on_click({
-                let view = view.clone();
-                move |_, window, cx| {
-                    view.update(cx, |this, cx| {
-                        this.open_path(path.clone(), window, cx);
-                        this.start_debug(cx);
-                    });
-                }
-            }));
+            .item(
+                PopupMenuItem::new("Run")
+                    .icon(icons::lucide(LucideIcon::Play))
+                    .on_click({
+                        let view = view.clone();
+                        let path = path.clone();
+                        move |_, window, cx| {
+                            view.update(cx, |this, cx| {
+                                this.open_path(path.clone(), window, cx);
+                                this.run_active(cx);
+                            });
+                        }
+                    }),
+            )
+            .item(
+                PopupMenuItem::new("Debug")
+                    .icon(icons::lucide(LucideIcon::Bug))
+                    .on_click({
+                        let view = view.clone();
+                        move |_, window, cx| {
+                            view.update(cx, |this, cx| {
+                                this.open_path(path.clone(), window, cx);
+                                this.start_debug(cx);
+                            });
+                        }
+                    }),
+            );
     }
     for (label, command) in extension_items {
         let view = view.clone();
@@ -4087,17 +4179,26 @@ impl RgideApp {
                 let path = item.path.clone();
                 let line = item.line;
                 let character = item.character;
-                let label = format!(
-                    "  {}:{}  {}",
-                    item.line + 1,
-                    item.character + 1,
-                    item.message
-                );
+                let is_error = matches!(item.severity, lsp_types::DiagnosticSeverity::ERROR);
+                let icon = if is_error {
+                    LucideIcon::CircleX
+                } else {
+                    LucideIcon::TriangleAlert
+                };
+                let color = if is_error {
+                    cx.theme().danger
+                } else {
+                    cx.theme().warning
+                };
+                let label = format!("{}:{}  {}", item.line + 1, item.character + 1, item.message);
                 list = list.child(
-                    div()
+                    h_flex()
                         .id(("problem", ix as u64 + path_hash(&path)))
+                        .gap_1()
+                        .items_center()
                         .text_xs()
                         .cursor_pointer()
+                        .child(icons::lucide(icon).size(px(14.)).text_color(color))
                         .child(label)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.jump_to(path.clone(), line, character, window, cx);
@@ -4300,14 +4401,14 @@ impl RgideApp {
             .child(results)
     }
 
-    fn test_mark_for(&self, path: &Path, line: usize) -> Option<&'static str> {
+    fn test_mark_for(&self, path: &Path, line: usize) -> Option<LucideIcon> {
         let report = self.test_report.as_ref()?;
         crate::testrun::marks_for_file(report, path)
             .into_iter()
             .find(|(mark_line, _)| *mark_line == line)
             .map(|(_, mark)| match mark {
-                crate::testrun::TestMark::Passed => "✓",
-                crate::testrun::TestMark::Failed => "✗",
+                crate::testrun::TestMark::Passed => LucideIcon::CircleCheck,
+                crate::testrun::TestMark::Failed => LucideIcon::CircleX,
             })
     }
 
@@ -4488,12 +4589,12 @@ impl RgideApp {
                 self.activity == *view && !self.settings_active
             };
             let icon = match view {
-                ActivityView::Explorer => IconName::Folder,
-                ActivityView::SourceControl => IconName::Github,
-                ActivityView::Debug => IconName::Inspector,
-                ActivityView::Outline => IconName::BookOpen,
-                ActivityView::Extensions => IconName::Bot,
-                ActivityView::Settings => IconName::Settings,
+                ActivityView::Explorer => icons::lucide(LucideIcon::Folder),
+                ActivityView::SourceControl => icons::lucide(LucideIcon::GitBranch),
+                ActivityView::Debug => icons::lucide(LucideIcon::Bug),
+                ActivityView::Outline => icons::lucide(LucideIcon::ListTree),
+                ActivityView::Extensions => icons::lucide(LucideIcon::Puzzle),
+                ActivityView::Settings => icons::lucide(LucideIcon::Settings),
             };
             bar = bar.child(
                 div()
@@ -4611,7 +4712,7 @@ impl RgideApp {
                         .ghost()
                         .cursor_pointer()
                         .small()
-                        .icon(IconName::Network)
+                        .icon(icons::lucide(LucideIcon::Network))
                         .label("Module graph")
                         .tooltip("Open the module graph")
                         .on_click(cx.listener(|this, _, _, cx| this.open_module_graph(cx))),
@@ -4711,10 +4812,20 @@ impl RgideApp {
             let enabled = extension.enabled;
             let mut row = v_flex()
                 .gap_1()
-                .child(div().text_sm().child(format!(
-                    "{} {}",
-                    extension.manifest.name, extension.manifest.version
-                )))
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .items_center()
+                        .child(
+                            icons::lucide(LucideIcon::Puzzle)
+                                .size(px(14.))
+                                .text_color(cx.theme().foreground),
+                        )
+                        .child(div().text_sm().child(format!(
+                            "{} {}",
+                            extension.manifest.name, extension.manifest.version
+                        ))),
+                )
                 .child(div().text_xs().child(extension.manifest.id.clone()));
             if !extension.manifest.description.is_empty() {
                 row = row.child(
@@ -4799,26 +4910,38 @@ impl RgideApp {
                     .ghost()
                     .cursor_pointer()
                     .small()
-                    .icon(IconName::Menu)
+                    .icon(icons::lucide(LucideIcon::Menu))
                     .tooltip("Menu")
                     .dropdown_menu(|menu: PopupMenu, _, _| {
-                        menu.menu_with_icon("New File", IconName::Plus, Box::new(NewFile))
-                            .menu_with_icon("Save All", IconName::Check, Box::new(SaveAll))
-                            .separator()
-                            .menu_with_icon(
-                                "Split Right",
-                                IconName::PanelRight,
-                                Box::new(SplitRight),
-                            )
-                            .menu_with_icon(
-                                "Split Down",
-                                IconName::PanelBottom,
-                                Box::new(SplitDown),
-                            )
-                            .menu("Preview", Box::new(TogglePreview))
-                            .menu("Open Preview to the Side", Box::new(PreviewToSide))
-                            .separator()
-                            .menu_with_icon("Settings", IconName::Settings, Box::new(OpenSettings))
+                        menu.menu_with_icon(
+                            "New File",
+                            icons::lucide(LucideIcon::Plus),
+                            Box::new(NewFile),
+                        )
+                        .menu_with_icon(
+                            "Save All",
+                            icons::lucide(LucideIcon::Save),
+                            Box::new(SaveAll),
+                        )
+                        .separator()
+                        .menu_with_icon(
+                            "Split Right",
+                            icons::lucide(LucideIcon::PanelRight),
+                            Box::new(SplitRight),
+                        )
+                        .menu_with_icon(
+                            "Split Down",
+                            icons::lucide(LucideIcon::PanelBottom),
+                            Box::new(SplitDown),
+                        )
+                        .menu("Preview", Box::new(TogglePreview))
+                        .menu("Open Preview to the Side", Box::new(PreviewToSide))
+                        .separator()
+                        .menu_with_icon(
+                            "Settings",
+                            icons::lucide(LucideIcon::Settings),
+                            Box::new(OpenSettings),
+                        )
                     }),
             )
             .child(
@@ -4826,7 +4949,7 @@ impl RgideApp {
                     .ghost()
                     .cursor_pointer()
                     .small()
-                    .icon(IconName::FolderOpen)
+                    .icon(icons::lucide(LucideIcon::FolderOpen))
                     .tooltip("Open Folder")
                     .on_click(
                         cx.listener(|this, _, window, cx| this.prompt_open_folder(window, cx)),
@@ -4837,7 +4960,7 @@ impl RgideApp {
                     .ghost()
                     .cursor_pointer()
                     .small()
-                    .icon(IconName::File)
+                    .icon(icons::lucide(LucideIcon::File))
                     .tooltip("Open File")
                     .on_click(cx.listener(|this, _, window, cx| this.prompt_open_file(window, cx))),
             )
@@ -4846,7 +4969,7 @@ impl RgideApp {
                     .ghost()
                     .cursor_pointer()
                     .small()
-                    .icon(IconName::Check)
+                    .icon(icons::lucide(LucideIcon::Save))
                     .tooltip("Save")
                     .on_click(cx.listener(|this, _, _, cx| this.save_active(cx))),
             )
@@ -4882,7 +5005,7 @@ impl RgideApp {
                     .primary()
                     .cursor_pointer()
                     .small()
-                    .icon(IconName::Play)
+                    .icon(icons::lucide(LucideIcon::Play))
                     .tooltip("Run")
                     .disabled(!toolbar.run)
                     .on_click(cx.listener(|this, _, _, cx| this.run_active(cx))),
@@ -4989,7 +5112,7 @@ impl RgideApp {
                     .danger()
                     .cursor_pointer()
                     .small()
-                    .icon(IconName::Square)
+                    .icon(icons::lucide(LucideIcon::Square))
                     .tooltip("Stop")
                     .disabled(!toolbar.stop)
                     .on_click(cx.listener(|this, _, _, cx| this.stop_run(cx))),
@@ -5000,9 +5123,9 @@ impl RgideApp {
                     .cursor_pointer()
                     .small()
                     .icon(if self.show_explorer {
-                        IconName::PanelLeftClose
+                        icons::lucide(LucideIcon::PanelLeftClose)
                     } else {
-                        IconName::PanelLeftOpen
+                        icons::lucide(LucideIcon::PanelLeftOpen)
                     })
                     .tooltip("Toggle explorer")
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_explorer(cx))),
@@ -5013,9 +5136,9 @@ impl RgideApp {
                     .cursor_pointer()
                     .small()
                     .icon(if self.show_output {
-                        IconName::PanelBottom
+                        icons::lucide(LucideIcon::PanelBottom)
                     } else {
-                        IconName::PanelBottomOpen
+                        icons::lucide(LucideIcon::PanelBottomOpen)
                     })
                     .tooltip("Toggle output")
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_output(cx))),
@@ -5025,7 +5148,7 @@ impl RgideApp {
                     .ghost()
                     .cursor_pointer()
                     .small()
-                    .icon(IconName::Settings2)
+                    .icon(icons::lucide(LucideIcon::Settings))
                     .tooltip("Compiler…")
                     .on_click(cx.listener(|this, _, window, cx| this.prompt_compiler(window, cx))),
             )
@@ -5175,23 +5298,22 @@ impl RgideApp {
                         move |ix, entry, _selected, _window, cx| {
                             view.update(cx, |_, cx| {
                                 let item = entry.item();
-                                let icon = if !entry.is_folder() {
-                                    IconName::File
-                                } else if entry.is_expanded() {
-                                    IconName::FolderOpen
-                                } else {
-                                    IconName::Folder
-                                };
+                                let path = PathBuf::from(item.id.as_str());
+                                let icon = icons::lucide(file_icon(
+                                    &path,
+                                    entry.is_folder(),
+                                    entry.is_expanded(),
+                                ))
+                                .text_color(cx.theme().sidebar_foreground);
                                 let chevron = if entry.is_folder() {
                                     if entry.is_expanded() {
-                                        IconName::ChevronDown
+                                        icons::lucide(LucideIcon::ChevronDown)
                                     } else {
-                                        IconName::ChevronRight
+                                        icons::lucide(LucideIcon::ChevronRight)
                                     }
                                 } else {
-                                    IconName::Dash
+                                    icons::lucide(LucideIcon::Minus)
                                 };
-                                let path = PathBuf::from(item.id.as_str());
                                 let color = root
                                     .as_ref()
                                     .and_then(|root| git.status_for(root, &path).map(status_color));
@@ -5511,6 +5633,10 @@ impl RgideApp {
                         this.hover(|this| this.bg(cx.theme().accent))
                     })
                     .active(|this| this.opacity(0.8))
+                    .child(
+                        icons::lucide(file_icon(&path, false, false))
+                            .text_color(cx.theme().foreground),
+                    )
                     .child(div().text_sm().child(title))
                     .child(
                         Button::new((
@@ -5521,7 +5647,7 @@ impl RgideApp {
                         .cursor_pointer()
                         .small()
                         .compact()
-                        .icon(IconName::Close)
+                        .icon(icons::lucide(LucideIcon::X))
                         .tooltip("Close tab")
                         .on_click(cx.listener({
                             let path = path.clone();
@@ -5579,6 +5705,7 @@ impl RgideApp {
                     .when(!self.graph_active, |this| {
                         this.hover(|this| this.bg(cx.theme().accent))
                     })
+                    .child(icons::lucide(LucideIcon::Network).text_color(cx.theme().foreground))
                     .child(div().text_sm().child("Module graph"))
                     .child(
                         Button::new("close-module-graph")
@@ -5586,7 +5713,7 @@ impl RgideApp {
                             .cursor_pointer()
                             .small()
                             .compact()
-                            .icon(IconName::Close)
+                            .icon(icons::lucide(LucideIcon::X))
                             .tooltip("Close module graph")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 cx.stop_propagation();
@@ -5615,6 +5742,7 @@ impl RgideApp {
                     .when(!self.settings_active, |this| {
                         this.hover(|this| this.bg(cx.theme().accent))
                     })
+                    .child(icons::lucide(LucideIcon::Settings).text_color(cx.theme().foreground))
                     .child(div().text_sm().child("Settings"))
                     .child(
                         Button::new("close-settings")
@@ -5622,7 +5750,7 @@ impl RgideApp {
                             .cursor_pointer()
                             .small()
                             .compact()
-                            .icon(IconName::Close)
+                            .icon(icons::lucide(LucideIcon::X))
                             .tooltip("Close settings")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 cx.stop_propagation();
@@ -5951,32 +6079,32 @@ impl RgideApp {
                 .quick_fix_lines
                 .get(&path)
                 .is_some_and(|lines| lines.contains(&line));
+            let test_mark = self.test_mark_for(&path, line);
             let mark = if is_main {
-                "▶"
+                Some(LucideIcon::Play)
             } else if is_break {
-                "●"
+                Some(LucideIcon::CircleDot)
             } else if has_fix {
-                "💡"
+                Some(LucideIcon::Lightbulb)
             } else if matches!(
                 severity.flatten(),
                 Some(lsp_types::DiagnosticSeverity::ERROR) | None
             ) && severity.is_some()
             {
-                "!"
+                Some(LucideIcon::CircleX)
             } else if severity.is_some() {
-                "▲"
-            } else if let Some(test_mark) = self.test_mark_for(&path, line) {
-                test_mark
+                Some(LucideIcon::TriangleAlert)
             } else {
-                ""
+                test_mark
             };
             let git_changed = self.line_has_git_mark(&path, line);
-            let color = if is_main {
+            let color = if is_main || mark == Some(LucideIcon::CircleCheck) {
                 rgb(0x22c55e)
-            } else if is_break || mark == "!" || mark == "✗" {
+            } else if is_break
+                || mark == Some(LucideIcon::CircleX)
+                || mark == Some(LucideIcon::CircleDot)
+            {
                 rgb(0xef4444)
-            } else if mark == "✓" {
-                rgb(0x22c55e)
             } else {
                 rgb(0xf59e0b)
             };
@@ -5999,7 +6127,9 @@ impl RgideApp {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(mark),
+                            .when_some(mark, |this, mark| {
+                                this.child(icons::lucide(mark).size(px(14.)).text_color(color))
+                            }),
                     )
                     .flex()
                     .items_start()
@@ -6026,9 +6156,21 @@ impl RgideApp {
                     }))
                     .context_menu(move |menu, _, _| {
                         menu_line.set(Some(line));
-                        menu.menu("Toggle Breakpoint", Box::new(ToggleBreakpoint))
-                            .menu("Set Condition", Box::new(SetBreakpointCondition))
-                            .menu("Clear All Breakpoints", Box::new(ClearBreakpoints))
+                        menu.menu_with_icon(
+                            "Toggle Breakpoint",
+                            icons::lucide(LucideIcon::CircleDot),
+                            Box::new(ToggleBreakpoint),
+                        )
+                        .menu_with_icon(
+                            "Set Condition",
+                            icons::lucide(LucideIcon::Pencil),
+                            Box::new(SetBreakpointCondition),
+                        )
+                        .menu_with_icon(
+                            "Clear All Breakpoints",
+                            icons::lucide(LucideIcon::Ban),
+                            Box::new(ClearBreakpoints),
+                        )
                     }),
             );
         }
@@ -6051,7 +6193,7 @@ impl RgideApp {
                             .ghost()
                             .cursor_pointer()
                             .small()
-                            .icon(IconName::SquareTerminal)
+                            .icon(icons::lucide(LucideIcon::Terminal))
                             .label("Terminal")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.bottom_tab = BottomTab::Terminal;
@@ -6067,7 +6209,7 @@ impl RgideApp {
                             .ghost()
                             .cursor_pointer()
                             .small()
-                            .icon(IconName::Inspector)
+                            .icon(icons::lucide(LucideIcon::Bug))
                             .label("Debug")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.bottom_tab = BottomTab::Debug;
@@ -6079,6 +6221,7 @@ impl RgideApp {
                             .ghost()
                             .cursor_pointer()
                             .small()
+                            .icon(icons::lucide(LucideIcon::CircleX))
                             .label("Problems")
                             .on_click(cx.listener(|this, _, _, cx| this.show_problems(cx))),
                     )
@@ -6087,6 +6230,7 @@ impl RgideApp {
                             .ghost()
                             .cursor_pointer()
                             .small()
+                            .icon(icons::lucide(LucideIcon::Search))
                             .label("References")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.bottom_tab = BottomTab::References;
@@ -6099,6 +6243,7 @@ impl RgideApp {
                             .ghost()
                             .cursor_pointer()
                             .small()
+                            .icon(icons::lucide(LucideIcon::Search))
                             .label("Search")
                             .on_click(cx.listener(|this, _, _, cx| this.show_search(cx))),
                     )
@@ -6107,6 +6252,7 @@ impl RgideApp {
                             .ghost()
                             .cursor_pointer()
                             .small()
+                            .icon(icons::lucide(LucideIcon::FlaskConical))
                             .label("Tests")
                             .on_click(cx.listener(|this, _, _, cx| this.show_tests(cx))),
                     )
@@ -6115,6 +6261,7 @@ impl RgideApp {
                             .ghost()
                             .cursor_pointer()
                             .small()
+                            .icon(icons::lucide(LucideIcon::Terminal))
                             .label("REPL")
                             .on_click(cx.listener(|this, _, _, cx| this.show_repl(cx))),
                     ),
@@ -6148,8 +6295,16 @@ impl RgideApp {
                     .px_2()
                     .overflow_y_scrollbar()
                     .context_menu(|menu, _, _| {
-                        menu.menu("Copy", Box::new(CopyTerminal))
-                            .menu("Clear", Box::new(ClearTerminal))
+                        menu.menu_with_icon(
+                            "Copy",
+                            icons::lucide(LucideIcon::Copy),
+                            Box::new(CopyTerminal),
+                        )
+                        .menu_with_icon(
+                            "Clear",
+                            icons::lucide(LucideIcon::Ban),
+                            Box::new(ClearTerminal),
+                        )
                     })
                     .font_family(cx.theme().mono_font_family.clone())
                     .text_sm()
@@ -6226,6 +6381,12 @@ impl RgideApp {
                 breaks = breaks.child(
                     h_flex()
                         .gap_1()
+                        .items_center()
+                        .child(
+                            icons::lucide(LucideIcon::CircleDot)
+                                .size(px(12.))
+                                .text_color(rgb(0xef4444)),
+                        )
                         .child(
                             Button::new(("bp-enable", ix))
                                 .ghost()
@@ -6456,7 +6617,17 @@ impl RgideApp {
                     .px_2()
                     .gap_1()
                     .overflow_y_scrollbar();
-                body = body.child(div().text_xs().child(format!("Branch: {branch}")));
+                body = body.child(
+                    h_flex()
+                        .gap_1()
+                        .items_center()
+                        .child(
+                            icons::lucide(LucideIcon::GitBranch)
+                                .size(px(14.))
+                                .text_color(cx.theme().foreground),
+                        )
+                        .child(div().text_xs().child(format!("Branch: {branch}"))),
+                );
                 body = body.child(div().text_xs().child("Staged"));
                 if staged.is_empty() {
                     body = body.child(div().text_xs().child("None"));
@@ -6466,6 +6637,11 @@ impl RgideApp {
                     body = body.child(
                         h_flex()
                             .gap_2()
+                            .child(
+                                icons::lucide(file_icon(Path::new(path), false, false))
+                                    .size(px(14.))
+                                    .text_color(cx.theme().foreground),
+                            )
                             .child(div().text_sm().child(path.clone()))
                             .child(
                                 Button::new(("unstage", ix))
@@ -6489,6 +6665,11 @@ impl RgideApp {
                     body = body.child(
                         h_flex()
                             .gap_2()
+                            .child(
+                                icons::lucide(file_icon(Path::new(path), false, false))
+                                    .size(px(14.))
+                                    .text_color(cx.theme().foreground),
+                            )
                             .child(
                                 div()
                                     .id(("git-diff", ix))
@@ -7015,10 +7196,18 @@ impl RgideApp {
                 .test_report
                 .as_ref()
                 .and_then(|report| report.tests.iter().find(|case| case.name == test.name));
-            let label = match mark {
-                Some(case) if case.ok => format!("✓ {}", test.name),
-                Some(case) => format!("✗ {} — {}", test.name, case.message),
-                None => format!("  {}", test.name),
+            let (mark_icon, mark_color, label) = match mark {
+                Some(case) if case.ok => (
+                    Some(LucideIcon::CircleCheck),
+                    rgb(0x22c55e),
+                    test.name.clone(),
+                ),
+                Some(case) => (
+                    Some(LucideIcon::CircleX),
+                    rgb(0xef4444),
+                    format!("{} — {}", test.name, case.message),
+                ),
+                None => (None, rgb(0x22c55e), test.name.clone()),
             };
             let file = test.file.clone();
             let line = test.line.saturating_sub(1) as u32;
@@ -7026,6 +7215,10 @@ impl RgideApp {
             list = list.child(
                 h_flex()
                     .gap_2()
+                    .items_center()
+                    .when_some(mark_icon, |this, icon| {
+                        this.child(icons::lucide(icon).size(px(14.)).text_color(mark_color))
+                    })
                     .child(
                         div()
                             .id(("test-jump", ix))

@@ -1,15 +1,15 @@
 use gpui::*;
 use gpui_component::{Theme, ThemeMode};
-use gpui_kit_assets::Assets;
 use rgide::app::{self, open_main_window};
 use rgide::highlight::register_rosegold;
+use rgide::icons::AppAssets;
 use rgide::launch::parse_args;
 
 fn main() {
     let launch = parse_args(std::env::args().skip(1));
 
     gpui_platform::application()
-        .with_assets(Assets)
+        .with_assets(AppAssets)
         .run(move |cx| {
             gpui_component::init(cx);
             register_rosegold();
