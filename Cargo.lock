@@ -5153,6 +5153,7 @@ dependencies = [
  "gpui_platform",
  "lsp-types",
  "portable-pty",
+ "regex",
  "rgide-ext-api",
  "serde",
  "serde_json",

@@ -6,14 +6,14 @@ use crate::file_tree::is_rosegold_file;
 use crate::pos::{offset_to_position, position_to_offset};
 use crate::uri::{path_to_uri, uri_to_path};
 use lsp_types::{
-    CompletionItem, CompletionItemKind, Diagnostic, DiagnosticSeverity, Hover, HoverContents,
-    LocationLink, MarkedString, Position, Range, Uri,
+    CodeAction, CompletionItem, CompletionItemKind, Diagnostic, DiagnosticSeverity, Hover,
+    HoverContents, Location, LocationLink, MarkedString, Position, Range, Uri, WorkspaceEdit,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin};
+use std::process::{Child, ChildStdin, Command};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -31,15 +31,32 @@ struct Inner {
     pending: Mutex<HashMap<u64, Sender<Result<Value, String>>>>,
     diagnostics: Mutex<HashMap<String, Vec<Diagnostic>>>,
     open_docs: Mutex<HashMap<String, i32>>,
+    capabilities: Mutex<ServerCapabilities>,
     alive: AtomicBool,
     child: Mutex<Child>,
 }
 
+/// Capabilities RGIDE uses from the language server.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ServerCapabilities {
+    pub definition: bool,
+    pub references: bool,
+    pub rename: bool,
+    pub code_action: bool,
+    pub workspace_diagnostic: bool,
+}
+
 impl LspClient {
     pub fn start(compiler: &Path, root: Option<&Path>) -> Result<Self, String> {
-        let mut child = lsp_command(compiler)
+        Self::start_command(lsp_command(compiler), root)
+            .map_err(|err| format!("failed to start `{} lsp`: {err}", compiler.display()))
+    }
+
+    /// Start a language server from an arbitrary command. Used by tests with a mock server.
+    pub fn start_command(mut command: Command, root: Option<&Path>) -> Result<Self, String> {
+        let mut child = command
             .spawn()
-            .map_err(|err| format!("failed to start `{} lsp`: {err}", compiler.display()))?;
+            .map_err(|err| format!("failed to start language server: {err}"))?;
         let stdin = child
             .stdin
             .take()
@@ -65,6 +82,7 @@ impl LspClient {
             pending: Mutex::new(HashMap::new()),
             diagnostics: Mutex::new(HashMap::new()),
             open_docs: Mutex::new(HashMap::new()),
+            capabilities: Mutex::new(ServerCapabilities::default()),
             alive: AtomicBool::new(true),
             child: Mutex::new(child),
         });
@@ -107,6 +125,27 @@ impl LspClient {
             .is_some_and(|docs| docs.contains_key(&uri))
     }
 
+    pub fn capabilities(&self) -> ServerCapabilities {
+        self.inner
+            .capabilities
+            .lock()
+            .map(|caps| caps.clone())
+            .unwrap_or_default()
+    }
+
+    /// Every diagnostic the server has published, keyed by URI.
+    pub fn all_diagnostics(&self) -> Vec<(String, Vec<Diagnostic>)> {
+        self.inner
+            .diagnostics
+            .lock()
+            .map(|map| {
+                map.iter()
+                    .map(|(uri, items)| (uri.clone(), items.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     pub fn diagnostics_for(&self, uri: &str) -> Vec<Diagnostic> {
         let Some(path) = uri_to_path(uri) else {
             return Vec::new();
@@ -114,12 +153,19 @@ impl LspClient {
         if !Self::accepts(&path) {
             return Vec::new();
         }
-        self.inner
-            .diagnostics
-            .lock()
-            .ok()
-            .and_then(|map| map.get(uri).cloned())
-            .unwrap_or_default()
+        let Ok(map) = self.inner.diagnostics.lock() else {
+            return Vec::new();
+        };
+        if let Some(items) = map.get(uri) {
+            return items.clone();
+        }
+        // Some servers publish a different file URI for the same path, especially on Windows.
+        for (stored, items) in map.iter() {
+            if uri_to_path(stored).as_ref() == Some(&path) {
+                return items.clone();
+            }
+        }
+        Vec::new()
     }
 
     pub fn sync_document(&self, path: &Path, text: &str) -> Result<(), String> {
@@ -216,6 +262,9 @@ impl LspClient {
         text: &str,
         offset: usize,
     ) -> Result<Vec<LocationLink>, String> {
+        if !self.capabilities().definition {
+            return Ok(Vec::new());
+        }
         self.sync_document(path, text)?;
         let pos = offset_to_position(text, offset);
         let result = self.request(
@@ -243,6 +292,121 @@ impl LspClient {
         )
     }
 
+    pub fn references(
+        &self,
+        path: &Path,
+        text: &str,
+        offset: usize,
+    ) -> Result<Vec<Location>, String> {
+        if !self.capabilities().references {
+            return Err("language server does not support find references".into());
+        }
+        self.sync_document(path, text)?;
+        let pos = offset_to_position(text, offset);
+        let result = self.request(
+            "textDocument/references",
+            json!({
+                "textDocument": { "uri": path_to_uri(path) },
+                "position": { "line": pos.line, "character": pos.character },
+                "context": { "includeDeclaration": true },
+            }),
+        )?;
+        if result.is_null() {
+            return Ok(Vec::new());
+        }
+        serde_json::from_value(result).map_err(|err| err.to_string())
+    }
+
+    pub fn rename(
+        &self,
+        path: &Path,
+        text: &str,
+        offset: usize,
+        new_name: &str,
+    ) -> Result<Option<WorkspaceEdit>, String> {
+        if !self.capabilities().rename {
+            return Err("language server does not support rename".into());
+        }
+        self.sync_document(path, text)?;
+        let pos = offset_to_position(text, offset);
+        let result = self.request(
+            "textDocument/rename",
+            json!({
+                "textDocument": { "uri": path_to_uri(path) },
+                "position": { "line": pos.line, "character": pos.character },
+                "newName": new_name,
+            }),
+        )?;
+        if result.is_null() {
+            return Ok(None);
+        }
+        serde_json::from_value(result)
+            .map(Some)
+            .map_err(|err| err.to_string())
+    }
+
+    pub fn code_actions(
+        &self,
+        path: &Path,
+        text: &str,
+        start: usize,
+        end: usize,
+    ) -> Result<Vec<CodeAction>, String> {
+        if !self.capabilities().code_action {
+            return Err("language server does not support code actions".into());
+        }
+        self.sync_document(path, text)?;
+        let start_pos = offset_to_position(text, start);
+        let end_pos = offset_to_position(text, end);
+        let diagnostics = self.diagnostics_for(&path_to_uri(path));
+        let result = self.request(
+            "textDocument/codeAction",
+            json!({
+                "textDocument": { "uri": path_to_uri(path) },
+                "range": {
+                    "start": { "line": start_pos.line, "character": start_pos.character },
+                    "end": { "line": end_pos.line, "character": end_pos.character },
+                },
+                "context": { "diagnostics": diagnostics },
+            }),
+        )?;
+        parse_code_actions(result)
+    }
+
+    /// Open a file if needed, wait for published diagnostics, and close it again
+    /// when this call opened it. Used to fill the Problems panel for closed files.
+    pub fn diagnostics_after_open(&self, path: &Path, text: &str) -> Vec<Diagnostic> {
+        if !Self::accepts(path) {
+            return Vec::new();
+        }
+        let already = self.document_open(path);
+        if self.sync_document(path, text).is_err() {
+            return Vec::new();
+        }
+        let uri = path_to_uri(path);
+        let mut diagnostics = Vec::new();
+        for _ in 0..20 {
+            thread::sleep(Duration::from_millis(25));
+            diagnostics = self.diagnostics_for(&uri);
+            if !diagnostics.is_empty() || already {
+                break;
+            }
+        }
+        if !already {
+            self.close_document(path);
+        }
+        diagnostics
+    }
+
+    /// Pull workspace diagnostics when the server advertises them.
+    pub fn workspace_diagnostics(&self) -> Result<Vec<(String, Vec<Diagnostic>)>, String> {
+        if !self.capabilities().workspace_diagnostic {
+            return Err("language server does not support workspace diagnostics".into());
+        }
+        let result = self.request("workspace/diagnostic", json!({ "previousResultIds": [] }))?;
+        parse_workspace_diagnostics(result)
+    }
+
     pub fn format(&self, path: &Path, text: &str) -> Result<Option<String>, String> {
         self.sync_document(path, text)?;
         let result = self.request(
@@ -267,15 +431,27 @@ impl LspClient {
 
     fn initialize(&self, root: Option<&Path>) -> Result<(), String> {
         let root_uri = root.map(path_to_uri);
-        let _ = self.request(
+        let result = self.request(
             "initialize",
             json!({
                 "processId": std::process::id(),
                 "rootUri": root_uri,
-                "capabilities": {},
+                "capabilities": {
+                    "workspace": { "workspaceEdit": { "documentChanges": true } },
+                    "textDocument": {
+                        "codeAction": {
+                            "codeActionLiteralSupport": {
+                                "codeActionKind": { "valueSet": ["quickfix", "refactor"] }
+                            }
+                        }
+                    }
+                },
                 "clientInfo": { "name": "RGIDE", "version": env!("CARGO_PKG_VERSION") },
             }),
         )?;
+        if let Ok(mut caps) = self.inner.capabilities.lock() {
+            *caps = parse_capabilities(&result);
+        }
         self.notify("initialized", json!({}))
     }
 
@@ -385,6 +561,71 @@ fn store_diagnostics(inner: &Inner, params: Option<&Value>) {
     if let Ok(mut map) = inner.diagnostics.lock() {
         map.insert(uri.to_string(), diagnostics);
     }
+}
+
+fn parse_capabilities(result: &Value) -> ServerCapabilities {
+    let caps = result.get("capabilities").unwrap_or(result);
+    ServerCapabilities {
+        definition: capability_enabled(caps.get("definitionProvider")),
+        references: capability_enabled(caps.get("referencesProvider")),
+        rename: capability_enabled(caps.get("renameProvider")),
+        code_action: capability_enabled(caps.get("codeActionProvider")),
+        workspace_diagnostic: caps
+            .get("diagnosticProvider")
+            .and_then(|value| value.get("workspaceDiagnostics"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    }
+}
+
+fn capability_enabled(value: Option<&Value>) -> bool {
+    match value {
+        Some(Value::Bool(flag)) => *flag,
+        Some(Value::Object(_)) => true,
+        _ => false,
+    }
+}
+
+fn parse_code_actions(result: Value) -> Result<Vec<CodeAction>, String> {
+    if result.is_null() {
+        return Ok(Vec::new());
+    }
+    let Some(items) = result.as_array() else {
+        return Ok(Vec::new());
+    };
+    let mut actions = Vec::new();
+    for item in items {
+        if let Ok(action) = serde_json::from_value::<CodeAction>(item.clone()) {
+            actions.push(action);
+            continue;
+        }
+        if let Some(title) = item.get("title").and_then(Value::as_str) {
+            actions.push(CodeAction {
+                title: title.to_string(),
+                ..CodeAction::default()
+            });
+        }
+    }
+    Ok(actions)
+}
+
+fn parse_workspace_diagnostics(result: Value) -> Result<Vec<(String, Vec<Diagnostic>)>, String> {
+    let Some(items) = result.get("items").and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for item in items {
+        let Some(uri) = item.get("uri").and_then(Value::as_str) else {
+            continue;
+        };
+        let diagnostics = item
+            .get("items")
+            .cloned()
+            .and_then(|value| serde_json::from_value(value).ok())
+            .unwrap_or_default();
+        out.push((uri.to_string(), diagnostics));
+    }
+    Ok(out)
 }
 
 fn parse_completions(result: Value) -> Result<Vec<CompletionItem>, String> {
@@ -641,5 +882,100 @@ mod tests {
             "expected parameter and type hints, got {labels:?} from {result}"
         );
         assert_eq!(text, saved);
+    }
+
+    fn mock_command(caps: &str) -> Option<Command> {
+        let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/mock_lsp.py");
+        let python = if cfg!(windows) { "python" } else { "python3" };
+        let mut command = Command::new(python);
+        command.arg(script).env("MOCK_LSP_CAPS", caps);
+        command.stdin(std::process::Stdio::piped());
+        command.stdout(std::process::Stdio::piped());
+        command.stderr(std::process::Stdio::piped());
+        Some(command)
+    }
+
+    #[test]
+    fn mock_server_supports_references_rename_and_code_actions() {
+        let Some(command) = mock_command("definition,references,rename,codeAction") else {
+            return;
+        };
+        let client = LspClient::start_command(command, None).expect("start mock lsp");
+        let caps = client.capabilities();
+        assert!(caps.definition && caps.references && caps.rename && caps.code_action);
+        assert!(!caps.workspace_diagnostic);
+
+        let dir = std::env::temp_dir().join(format!("rgide-mock-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("main.rg");
+        let text = "fn greet() {\n    greet();\n}\n";
+        std::fs::write(&path, text).unwrap();
+        client.sync_document(&path, text).unwrap();
+
+        let refs = client.references(&path, text, 3).expect("references");
+        assert_eq!(refs.len(), 2);
+
+        let edit = client
+            .rename(&path, text, 3, "hello")
+            .expect("rename")
+            .expect("workspace edit");
+        let renamed = edit
+            .changes
+            .as_ref()
+            .expect("changes")
+            .values()
+            .any(|edits| edits.iter().any(|item| item.new_text == "hello"));
+        assert!(renamed);
+
+        let actions = client
+            .code_actions(&path, text, 0, 0)
+            .expect("code actions");
+        assert!(actions.iter().any(|action| action.title.contains("Insert")));
+        client.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn mock_server_without_capabilities_degrades() {
+        let Some(command) = mock_command("") else {
+            return;
+        };
+        let client = LspClient::start_command(command, None).expect("start mock lsp");
+        let caps = client.capabilities();
+        assert!(!caps.references && !caps.rename && !caps.code_action && !caps.definition);
+        let path = PathBuf::from("main.rg");
+        assert!(client.references(&path, "fn greet() {}", 3).is_err());
+        assert!(client.rename(&path, "fn greet() {}", 3, "hello").is_err());
+        assert!(client.code_actions(&path, "fn greet() {}", 0, 0).is_err());
+        assert!(client.workspace_diagnostics().is_err());
+        let defs = client.definitions(&path, "fn greet() {}", 3).unwrap();
+        assert!(defs.is_empty());
+        client.shutdown();
+    }
+
+    #[test]
+    fn mock_server_workspace_diagnostics_when_advertised() {
+        let Some(command) = mock_command("workspaceDiagnostic") else {
+            return;
+        };
+        let client = LspClient::start_command(command, None).expect("start mock lsp");
+        assert!(client.capabilities().workspace_diagnostic);
+        let dir = std::env::temp_dir().join(format!("rgide-mock-diag-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("broken.rg");
+        let text = "fn main() {\n    BAD\n}\n";
+        std::fs::write(&path, text).unwrap();
+        client.sync_document(&path, text).unwrap();
+        let items = client
+            .workspace_diagnostics()
+            .expect("workspace diagnostics");
+        assert!(
+            items
+                .iter()
+                .any(|(_, diags)| diags.iter().any(|d| d.message.contains("mock"))),
+            "{items:?}"
+        );
+        client.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
