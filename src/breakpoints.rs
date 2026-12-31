@@ -10,6 +10,12 @@ pub struct BreakpointStore {
     /// Absolute file path to zero-based line numbers.
     #[serde(default)]
     pub files: BTreeMap<String, Vec<usize>>,
+    /// Optional conditions, keyed by file then zero-based line.
+    #[serde(default)]
+    pub conditions: BTreeMap<String, BTreeMap<usize, String>>,
+    /// Disabled breakpoints. Missing means enabled.
+    #[serde(default)]
+    pub disabled: BTreeMap<String, Vec<usize>>,
 }
 
 impl BreakpointStore {
@@ -54,16 +60,116 @@ impl BreakpointStore {
         if entry.is_empty() {
             self.files.remove(&key(file));
         }
+        if !self.contains(file, line) {
+            self.clear_meta(file, line);
+        }
+    }
+
+    pub fn condition(&self, file: &Path, line: usize) -> Option<String> {
+        self.conditions
+            .get(&key(file))
+            .and_then(|lines| lines.get(&line))
+            .cloned()
+            .filter(|text| !text.trim().is_empty())
+    }
+
+    pub fn set_condition(&mut self, file: &Path, line: usize, condition: &str) {
+        if !self.contains(file, line) {
+            self.toggle(file, line);
+        }
+        let trimmed = condition.trim();
+        if trimmed.is_empty() {
+            if let Some(lines) = self.conditions.get_mut(&key(file)) {
+                lines.remove(&line);
+                if lines.is_empty() {
+                    self.conditions.remove(&key(file));
+                }
+            }
+            return;
+        }
+        self.conditions
+            .entry(key(file))
+            .or_default()
+            .insert(line, trimmed.to_string());
+    }
+
+    pub fn enabled(&self, file: &Path, line: usize) -> bool {
+        self.contains(file, line)
+            && !self
+                .disabled
+                .get(&key(file))
+                .map(|lines| lines.contains(&line))
+                .unwrap_or(false)
+    }
+
+    pub fn set_enabled(&mut self, file: &Path, line: usize, enabled: bool) {
+        if !self.contains(file, line) {
+            return;
+        }
+        let entry = self.disabled.entry(key(file)).or_default();
+        if enabled {
+            entry.retain(|item| *item != line);
+        } else if !entry.contains(&line) {
+            entry.push(line);
+            entry.sort_unstable();
+        }
+        if entry.is_empty() {
+            self.disabled.remove(&key(file));
+        }
+    }
+
+    pub fn remove(&mut self, file: &Path, line: usize) {
+        if self.contains(file, line) {
+            self.toggle(file, line);
+        }
+    }
+
+    /// Enabled breakpoints with their conditions, for the debug adapter.
+    pub fn enabled_specs(&self) -> Vec<(PathBuf, Vec<(usize, Option<String>)>)> {
+        self.files
+            .iter()
+            .map(|(file, lines)| {
+                let path = PathBuf::from(file);
+                let specs: Vec<(usize, Option<String>)> = lines
+                    .iter()
+                    .copied()
+                    .filter(|line| self.enabled(&path, *line))
+                    .map(|line| (line, self.condition(&path, line)))
+                    .collect();
+                (path, specs)
+            })
+            .filter(|(_, specs)| !specs.is_empty())
+            .collect()
+    }
+
+    fn clear_meta(&mut self, file: &Path, line: usize) {
+        if let Some(lines) = self.conditions.get_mut(&key(file)) {
+            lines.remove(&line);
+            if lines.is_empty() {
+                self.conditions.remove(&key(file));
+            }
+        }
+        self.set_enabled(file, line, true);
+        if let Some(lines) = self.disabled.get_mut(&key(file)) {
+            lines.retain(|item| *item != line);
+            if lines.is_empty() {
+                self.disabled.remove(&key(file));
+            }
+        }
     }
 
     /// Drop every breakpoint in every file.
     pub fn clear_all(&mut self) {
         self.files.clear();
+        self.conditions.clear();
+        self.disabled.clear();
     }
 
     /// Forget breakpoints for `path`, or for every file under a deleted folder.
     pub fn remove_path(&mut self, path: &Path) {
         self.files.retain(|file, _| !path_matches(file, path));
+        self.conditions.retain(|file, _| !path_matches(file, path));
+        self.disabled.retain(|file, _| !path_matches(file, path));
     }
 
     /// Move breakpoints from `from` to `to`, including files inside a renamed folder.
@@ -74,9 +180,27 @@ impl BreakpointStore {
             .filter(|(file, _)| path_matches(file, from))
             .map(|(file, lines)| (rewrite_key(file, from, to), lines.clone()))
             .collect();
+        let moved_conditions: Vec<(String, BTreeMap<usize, String>)> = self
+            .conditions
+            .iter()
+            .filter(|(file, _)| path_matches(file, from))
+            .map(|(file, lines)| (rewrite_key(file, from, to), lines.clone()))
+            .collect();
+        let moved_disabled: Vec<(String, Vec<usize>)> = self
+            .disabled
+            .iter()
+            .filter(|(file, _)| path_matches(file, from))
+            .map(|(file, lines)| (rewrite_key(file, from, to), lines.clone()))
+            .collect();
         self.remove_path(from);
         for (file, lines) in moved {
             self.files.insert(file, lines);
+        }
+        for (file, lines) in moved_conditions {
+            self.conditions.insert(file, lines);
+        }
+        for (file, lines) in moved_disabled {
+            self.disabled.insert(file, lines);
         }
     }
 
@@ -85,9 +209,54 @@ impl BreakpointStore {
         let Some(lines) = self.files.get_mut(&key(file)) else {
             return;
         };
+        let previous = lines.clone();
         *lines = shift_lines(lines, old, new);
-        if lines.is_empty() {
+        let next = lines.clone();
+        if next.is_empty() {
             self.files.remove(&key(file));
+        }
+        self.shift_meta(file, &previous, &next, old, new);
+    }
+
+    fn shift_meta(
+        &mut self,
+        file: &Path,
+        previous: &[usize],
+        next: &[usize],
+        old: &str,
+        new: &str,
+    ) {
+        let remap = |line: usize| -> Option<usize> {
+            let shifted = shift_lines(&[line], old, new);
+            shifted.first().copied().filter(|line| next.contains(line))
+        };
+        if let Some(conditions) = self.conditions.remove(&key(file)) {
+            let mut moved = BTreeMap::new();
+            for (line, condition) in conditions {
+                if previous.contains(&line) {
+                    if let Some(next_line) = remap(line) {
+                        moved.insert(next_line, condition);
+                    }
+                }
+            }
+            if !moved.is_empty() {
+                self.conditions.insert(key(file), moved);
+            }
+        }
+        if let Some(disabled) = self.disabled.remove(&key(file)) {
+            let mut moved = Vec::new();
+            for line in disabled {
+                if previous.contains(&line) {
+                    if let Some(next_line) = remap(line) {
+                        moved.push(next_line);
+                    }
+                }
+            }
+            moved.sort_unstable();
+            moved.dedup();
+            if !moved.is_empty() {
+                self.disabled.insert(key(file), moved);
+            }
         }
     }
 }
@@ -209,5 +378,24 @@ mod tests {
         assert!(store.contains(Path::new("/proj/app/lib.rg"), 1));
         store.clear_all();
         assert!(store.files.is_empty());
+    }
+
+    #[test]
+    fn conditions_and_disabled_breakpoints_follow_the_file() {
+        let mut store = BreakpointStore::default();
+        let file = PathBuf::from("/proj/main.rg");
+        store.toggle(&file, 4);
+        store.set_condition(&file, 4, "count > 1");
+        store.set_enabled(&file, 4, false);
+        assert_eq!(store.condition(&file, 4).as_deref(), Some("count > 1"));
+        assert!(!store.enabled(&file, 4));
+        assert!(store.enabled_specs().is_empty());
+        store.set_enabled(&file, 4, true);
+        assert_eq!(
+            store.enabled_specs()[0].1[0].1.as_deref(),
+            Some("count > 1")
+        );
+        store.follow_edit(&file, "a\nb\nc\nd\ne\n", "a\nb\nNEW\nc\nd\ne\n");
+        assert_eq!(store.condition(&file, 5).as_deref(), Some("count > 1"));
     }
 }
