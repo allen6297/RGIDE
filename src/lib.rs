@@ -15,6 +15,7 @@ pub mod grammar;
 pub mod gutter;
 pub mod highlight;
 pub mod hints;
+pub mod icons;
 pub mod ignore;
 pub mod keybindings;
 pub mod languages;
