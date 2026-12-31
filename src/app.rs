@@ -3,8 +3,8 @@
 use crate::breakpoints::BreakpointStore;
 use crate::compiler::{self, CompilerLookup, fmt_command};
 use crate::dap::{
-    DebugEvent, DebugSession, LaunchConfig, StackFrame, Variable, compiler_supports_dap,
-    missing_adapter_message,
+    BreakpointSpec, DebugCapabilities, DebugEvent, DebugSession, LaunchConfig, StackFrame,
+    Variable, compiler_supports_dap, missing_adapter_message,
 };
 use crate::explorer::FolderExpansion;
 use crate::file_tree::{self, FsNode};
@@ -15,8 +15,12 @@ use crate::hints;
 use crate::launch::Launch;
 use crate::lsp::client::{LspClient, diagnostic_char_range};
 use crate::mod_blocks::{self, DEFAULT_PALETTE};
+use crate::modgraph::{self, GRAPH_NODE_HEIGHT, GRAPH_NODE_WIDTH, ModuleGraph};
+use crate::outline::{self, OutlineKind};
+use crate::panels::{self, ActivityView, ExtensionRegistry};
 use crate::pos::lsp_to_char_position;
 use crate::run::run_cwd;
+use crate::runconfig::{self, Backend, RunConfigs};
 use crate::settings::{self, Settings};
 use crate::terminal::{TermEvent, TerminalSession};
 use crate::text::{read_normalized, write_with_ending};
@@ -48,6 +52,8 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 actions!(
@@ -70,14 +76,17 @@ actions!(
         ClearBreakpoints,
         Debug,
         CopyTerminal,
-        ClearTerminal
+        ClearTerminal,
+        SetBreakpointCondition,
+        UseInterpreter,
+        UseLlvm,
+        UseWasm
     ]
 );
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BottomTab {
     Terminal,
-    Git,
     Debug,
 }
 
@@ -185,12 +194,29 @@ pub struct RgideApp {
     git_refreshing: bool,
     git_refresh_again: bool,
     run_starting: bool,
-    debug: Option<DebugSession>,
+    debug: Option<Arc<DebugSession>>,
     debug_output: String,
     debug_stack: Vec<StackFrame>,
     debug_vars: Vec<Variable>,
     debug_stopped: bool,
     debug_waiting_input: bool,
+    activity: ActivityView,
+    extensions: ExtensionRegistry,
+    run_configs: RunConfigs,
+    run_args: Entity<InputState>,
+    watch_input: Entity<InputState>,
+    repl_input: Entity<InputState>,
+    condition_input: Entity<InputState>,
+    repl_result: String,
+    watches: Vec<String>,
+    watch_values: Vec<(String, String)>,
+    expanded_vars: HashMap<i64, Vec<Variable>>,
+    debug_caps: DebugCapabilities,
+    module_graph: ModuleGraph,
+    debug_hover: DebugHover,
+    graph_tab: bool,
+    graph_active: bool,
+    condition_prompt: Option<usize>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -202,6 +228,11 @@ impl RgideApp {
         let git_input = cx.new(|cx| InputState::new(window, cx).placeholder("Commit message"));
         let term_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Type input and press Enter"));
+        let run_args = cx.new(|cx| InputState::new(window, cx).placeholder("Program arguments"));
+        let watch_input = cx.new(|cx| InputState::new(window, cx).placeholder("Watch expression"));
+        let repl_input = cx.new(|cx| InputState::new(window, cx).placeholder("Evaluate or assign"));
+        let condition_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Breakpoint condition"));
         let color_picker = cx.new(|cx| ColorPickerState::new(window, cx));
         let show_explorer = settings.show_explorer;
         let show_output = settings.show_output;
@@ -222,6 +253,10 @@ impl RgideApp {
             git: RepoState::NotARepo,
             git_input: git_input.clone(),
             term_input: term_input.clone(),
+            run_args: run_args.clone(),
+            watch_input: watch_input.clone(),
+            repl_input: repl_input.clone(),
+            condition_input: condition_input.clone(),
             color_picker: color_picker.clone(),
             color_target: None,
             bottom_tab: BottomTab::Terminal,
@@ -250,6 +285,19 @@ impl RgideApp {
             debug_vars: Vec::new(),
             debug_stopped: false,
             debug_waiting_input: false,
+            activity: ActivityView::Explorer,
+            extensions: ExtensionRegistry::default(),
+            run_configs: RunConfigs::default(),
+            repl_result: String::new(),
+            watches: Vec::new(),
+            watch_values: Vec::new(),
+            expanded_vars: HashMap::new(),
+            debug_caps: DebugCapabilities::default(),
+            module_graph: ModuleGraph::default(),
+            debug_hover: DebugHover::default(),
+            graph_tab: false,
+            graph_active: false,
+            condition_prompt: None,
             _subscriptions: Vec::new(),
         };
 
@@ -351,6 +399,7 @@ impl RgideApp {
         let provider = Rc::new(RoseLsp {
             client: lsp,
             path: path.clone(),
+            debug: self.debug_hover.clone(),
         });
         let view = cx.entity().downgrade();
         editor.update(cx, |state, cx| {
@@ -401,7 +450,22 @@ impl RgideApp {
         self.reload_tree(cx);
         self.start_lsp(cx);
         self.refresh_git(cx);
+        self.reload_project_views();
         cx.notify();
+    }
+
+    fn reload_project_views(&mut self) {
+        let Some(root) = self.workspace.root.clone() else {
+            self.module_graph = ModuleGraph::default();
+            self.run_configs = RunConfigs::default();
+            return;
+        };
+        self.run_configs = RunConfigs::load(&root);
+        if let Some(path) = self.workspace.active_tab().map(|tab| tab.path.clone()) {
+            self.run_configs.ensure_default(&path);
+        }
+        let graph_root = root.clone();
+        self.module_graph = modgraph::project_graph(&graph_root);
     }
 
     fn reload_tree(&mut self, cx: &mut Context<Self>) {
@@ -476,6 +540,7 @@ impl RgideApp {
             self.editors.push(editor);
         }
         self.workspace.active = Some(ix);
+        self.graph_active = false;
         if let Some(lsp) = &self.lsp
             && let Some(tab) = self.workspace.tabs.get(ix)
         {
@@ -756,6 +821,7 @@ impl RgideApp {
             return;
         }
         let cwd = run_cwd(&path, self.workspace.root.as_ref());
+        let (backend, args, path) = self.run_target(path, cx);
         self.stop_terminal();
         self.terminal_exit_reported = false;
         self.show_output = true;
@@ -770,7 +836,8 @@ impl RgideApp {
                     let compiler = compiler.clone();
                     let path = path.clone();
                     let cwd = cwd.clone();
-                    async move { start_run_session(&compiler, &path, &cwd) }
+                    let args = args.clone();
+                    async move { start_run_session(&compiler, &path, &cwd, backend, &args) }
                 })
                 .await;
             this.update(cx, |this, cx| {
@@ -789,6 +856,110 @@ impl RgideApp {
             .ok();
         })
         .detach();
+    }
+
+    fn run_target(
+        &mut self,
+        active: PathBuf,
+        cx: &mut Context<Self>,
+    ) -> (Backend, Vec<String>, PathBuf) {
+        let typed = runconfig::split_args(&self.run_args.read(cx).value());
+        if let Some(root) = self.workspace.root.clone() {
+            self.run_configs.ensure_default(&active);
+            if let Some(config) = self.run_configs.configs.get_mut(self.run_configs.active) {
+                if !typed.is_empty() {
+                    config.args = typed.clone();
+                }
+                let file = if config.file.is_empty() {
+                    active.clone()
+                } else {
+                    let candidate = PathBuf::from(&config.file);
+                    if candidate.is_absolute() {
+                        candidate
+                    } else {
+                        root.join(candidate)
+                    }
+                };
+                let backend = config.backend;
+                let args = if typed.is_empty() {
+                    config.args.clone()
+                } else {
+                    typed
+                };
+                let _ = self.run_configs.save(&root);
+                return (backend, args, file);
+            }
+        }
+        (Backend::Interpreter, typed, active)
+    }
+
+    fn set_backend(&mut self, backend: Backend, cx: &mut Context<Self>) {
+        let Some(root) = self.workspace.root.clone() else {
+            self.status = "Open a folder to save a run configuration".into();
+            cx.notify();
+            return;
+        };
+        let file = self
+            .workspace
+            .active_tab()
+            .map(|tab| tab.path.clone())
+            .unwrap_or_else(|| root.join("main.rg"));
+        self.run_configs.ensure_default(&file);
+        if let Some(config) = self.run_configs.configs.get_mut(self.run_configs.active) {
+            config.backend = backend;
+            self.status = format!("Run backend: {}", backend.label());
+        }
+        let _ = self.run_configs.save(&root);
+        cx.notify();
+    }
+
+    fn backend_menu(
+        menu: PopupMenu,
+        _window: &mut Window,
+        _cx: &mut Context<PopupMenu>,
+    ) -> PopupMenu {
+        menu.menu("Interpreter", Box::new(UseInterpreter))
+            .menu("LLVM", Box::new(UseLlvm))
+            .menu("Wasm", Box::new(UseWasm))
+    }
+
+    fn open_module_graph(&mut self, cx: &mut Context<Self>) {
+        self.reload_project_views();
+        self.graph_tab = true;
+        self.graph_active = true;
+        cx.notify();
+    }
+
+    fn begin_condition_prompt(&mut self, line: usize, cx: &mut Context<Self>) {
+        let Some(path) = self.workspace.active_tab().map(|tab| tab.path.clone()) else {
+            return;
+        };
+        if !self.breakpoints.contains(&path, line) {
+            self.breakpoints.toggle(&path, line);
+            let _ = self.breakpoints.save();
+        }
+        self.condition_prompt = Some(line);
+        self.status = format!("Condition for line {}", line + 1);
+        cx.notify();
+    }
+
+    fn apply_condition_prompt(&mut self, cx: &mut Context<Self>) {
+        let Some(line) = self.condition_prompt else {
+            return;
+        };
+        let Some(path) = self.workspace.active_tab().map(|tab| tab.path.clone()) else {
+            return;
+        };
+        let condition = self.condition_input.read(cx).value().to_string();
+        self.breakpoints.set_condition(&path, line, &condition);
+        let _ = self.breakpoints.save();
+        self.condition_prompt = None;
+        self.status = if condition.trim().is_empty() {
+            format!("Cleared condition on line {}", line + 1)
+        } else {
+            format!("Condition on line {}: {}", line + 1, condition.trim())
+        };
+        cx.notify();
     }
 
     fn start_shell(&mut self, cx: &mut Context<Self>) {
@@ -883,7 +1054,8 @@ impl RgideApp {
             if !compiler_supports_dap(&found.path) {
                 self.status = missing_adapter_message(&format!("{} dap", found.path.display()));
                 self.show_output = true;
-                self.bottom_tab = BottomTab::Debug;
+                self.activity = ActivityView::Debug;
+                self.show_explorer = true;
                 self.debug_output = format!("{}\n", self.status);
                 cx.notify();
                 return;
@@ -900,15 +1072,21 @@ impl RgideApp {
         };
         let cwd = run_cwd(&path, self.workspace.root.as_ref());
         let mut breakpoints = Vec::new();
-        for (file, lines) in &self.breakpoints.files {
-            if !lines.is_empty() {
-                breakpoints.push((PathBuf::from(file), lines.clone()));
-            }
+        for (file, specs) in self.breakpoints.enabled_specs() {
+            let specs = specs
+                .into_iter()
+                .map(|(line, condition)| BreakpointSpec { line, condition })
+                .collect();
+            breakpoints.push((file, specs));
         }
         let launch = LaunchConfig {
             program: path,
             cwd,
-            args: Vec::new(),
+            args: self
+                .run_configs
+                .active_config()
+                .map(|config| config.args.clone())
+                .unwrap_or_default(),
             stop_on_entry: true,
             stdin: None,
         };
@@ -918,15 +1096,25 @@ impl RgideApp {
             cx.notify();
             return;
         }
-        self.debug = Some(session);
+        self.debug_caps = session.capabilities();
+        self.debug_hover.set(Some(Arc::new(session)));
+        self.debug = self.debug_hover.session();
         self.debug_output.clear();
         self.debug_stack.clear();
         self.debug_vars.clear();
+        self.expanded_vars.clear();
+        self.watch_values.clear();
         self.debug_stopped = false;
         self.debug_waiting_input = false;
+        self.activity = ActivityView::Debug;
+        self.show_explorer = true;
         self.show_output = true;
         self.bottom_tab = BottomTab::Debug;
-        self.status = "Debugging…".into();
+        self.status = if self.debug_caps.conditional_breakpoints {
+            "Debugging…".into()
+        } else {
+            "Debugging. This compiler ignores breakpoint conditions.".into()
+        };
         cx.notify();
     }
 
@@ -945,6 +1133,7 @@ impl RgideApp {
             self.status = err;
         } else {
             self.debug_stopped = false;
+            self.debug_hover.set_stopped(false, 0);
             self.clear_debug_line(cx);
             self.status = "Debugging…".into();
         }
@@ -955,6 +1144,8 @@ impl RgideApp {
         if let Some(session) = self.debug.take() {
             let _ = session.disconnect();
         }
+        self.debug_hover.set(None);
+        self.debug_hover.set_stopped(false, 0);
         self.debug_stopped = false;
         self.debug_waiting_input = false;
         self.debug_output.push_str("\n[debug stopped]\n");
@@ -978,11 +1169,15 @@ impl RgideApp {
                 DebugEvent::Output(text) => self.debug_output.push_str(&text),
                 DebugEvent::Stopped { reason } => {
                     self.debug_stopped = true;
+                    self.debug_hover.set_stopped(true, 0);
                     self.status = format!("Stopped ({reason})");
                     stopped = true;
                 }
                 DebugEvent::ReadLine => {
                     self.debug_waiting_input = true;
+                    self.activity = ActivityView::Debug;
+                    self.show_explorer = true;
+                    self.show_output = true;
                     self.bottom_tab = BottomTab::Debug;
                     self.status = "Program is waiting for input".into();
                 }
@@ -1004,12 +1199,14 @@ impl RgideApp {
                 match frames {
                     Ok(frames) => {
                         if let Some(frame) = frames.first().cloned() {
+                            self.debug_hover.set_stopped(true, frame.id);
                             self.highlight_debug_frame(&frame, window, cx);
                         }
                         if let Some(vars) = vars {
                             self.debug_vars = vars;
                         }
                         self.debug_stack = frames;
+                        self.refresh_watches();
                     }
                     Err(err) => self.status = err,
                 }
@@ -1019,6 +1216,7 @@ impl RgideApp {
             if let Some(session) = self.debug.take() {
                 session.shutdown();
             }
+            self.debug_hover.set(None);
             self.debug_stopped = false;
             self.debug_waiting_input = false;
             self.clear_debug_line(cx);
@@ -1678,10 +1876,43 @@ impl RgideApp {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
+struct DebugHover {
+    session: Arc<Mutex<Option<Arc<DebugSession>>>>,
+    frame: Arc<AtomicI64>,
+    stopped: Arc<AtomicBool>,
+}
+
+impl DebugHover {
+    fn set(&self, session: Option<Arc<DebugSession>>) {
+        if let Ok(mut slot) = self.session.lock() {
+            *slot = session;
+        }
+        if self
+            .session
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+            .is_none()
+        {
+            self.set_stopped(false, 0);
+        }
+    }
+
+    fn session(&self) -> Option<Arc<DebugSession>> {
+        self.session.lock().ok().and_then(|slot| slot.clone())
+    }
+
+    fn set_stopped(&self, stopped: bool, frame: i64) {
+        self.stopped.store(stopped, Ordering::SeqCst);
+        self.frame.store(frame, Ordering::SeqCst);
+    }
+}
+
 struct RoseLsp {
     client: LspClient,
     path: PathBuf,
+    debug: DebugHover,
 }
 
 struct HintProvider {
@@ -1761,7 +1992,27 @@ impl HoverProvider for RoseLsp {
         let client = self.client.clone();
         let path = self.path.clone();
         let source = text.to_string();
+        let debug = self.debug.clone();
         cx.background_spawn(async move {
+            if debug.stopped.load(Ordering::SeqCst) {
+                if let Some(expr) = identifier_at(&source, offset) {
+                    if let Some(session) = debug.session() {
+                        if session.capabilities().evaluate_for_hovers {
+                            let frame = debug.frame.load(Ordering::SeqCst);
+                            if let Ok(value) = session.evaluate(&expr, frame, "hover") {
+                                return Ok(Some(Hover {
+                                    contents: lsp_types::HoverContents::Scalar(
+                                        lsp_types::MarkedString::String(format!(
+                                            "{expr} = {value}"
+                                        )),
+                                    ),
+                                    range: None,
+                                }));
+                            }
+                        }
+                    }
+                }
+            }
             match client.hover(&path, &source, offset) {
                 Ok(hover) => Ok(hover),
                 Err(_) => Ok(None),
@@ -1827,6 +2078,7 @@ fn editor_menu(
         menu_line.set(Some(row));
         return menu
             .menu("Toggle Breakpoint", Box::new(ToggleBreakpoint))
+            .menu("Set Condition", Box::new(SetBreakpointCondition))
             .menu("Clear All Breakpoints", Box::new(ClearBreakpoints));
     }
     let caps = state.context_menu_capabilities();
@@ -2022,44 +2274,86 @@ fn start_run_session(
     compiler: &std::path::Path,
     file: &std::path::Path,
     cwd: &std::path::Path,
+    backend: Backend,
+    args: &[String],
 ) -> Result<(TerminalSession, String), String> {
-    let output = compiler::native_run_path(file);
-    if let Some(parent) = output.parent() {
-        let _ = std::fs::create_dir_all(parent);
+    let wasm_out = runconfig::wasm_output_path(file);
+    if backend == Backend::Wasm {
+        if let Some(parent) = wasm_out.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
     }
-    let mut link = compiler::link_command(compiler, file, &output);
-    link.current_dir(cwd);
-    match link.output() {
-        Ok(result) if result.status.success() && output.is_file() => {
-            let session = TerminalSession::spawn_program(&output, &[], Some(cwd))?;
+    let argv = runconfig::backend_args(backend, file, args, &wasm_out);
+    let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+    match TerminalSession::spawn_program(compiler, &refs, Some(cwd)) {
+        Ok(session) => {
+            let banner = format!("$ {} {}\n", compiler.display(), argv.join(" "));
+            Ok((session, banner))
+        }
+        Err(err) if backend == Backend::Llvm => {
+            let output = compiler::native_run_path(file);
+            if let Some(parent) = output.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let mut link = compiler::link_command(compiler, file, &output);
+            link.current_dir(cwd);
+            let linked = link.output().map_err(|link_err| link_err.to_string())?;
+            if !linked.status.success() || !output.is_file() {
+                return Err(format!(
+                    "llvm --run failed to start ({err}) and native link failed"
+                ));
+            }
+            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            let session = TerminalSession::spawn_program(&output, &arg_refs, Some(cwd))?;
             let banner = format!(
-                "$ {} llvm --link {}\n$ {}\n",
+                "$ {} llvm --run {}\nllvm --run failed to start ({err}). Fell back to a linked binary.\n$ {}\n",
                 compiler.display(),
                 file.display(),
                 output.display()
             );
             Ok((session, banner))
         }
-        other => {
-            let detail = match other {
-                Ok(result) => {
-                    let mut text = String::from_utf8_lossy(&result.stderr).into_owned();
-                    if text.trim().is_empty() {
-                        text = String::from_utf8_lossy(&result.stdout).into_owned();
-                    }
-                    text
-                }
-                Err(err) => err.to_string(),
-            };
-            let file_arg = file.to_string_lossy().to_string();
-            let session = TerminalSession::spawn_program(compiler, &["run", &file_arg], Some(cwd))?;
-            let banner = format!(
-                "$ {} run {}\nNative link unavailable ({detail}). Interpreter output appears after the program exits, so prompts may show only after input.\n",
-                compiler.display(),
-                file.display()
-            );
-            Ok((session, banner))
+        Err(err) => Err(err),
+    }
+}
+
+fn parse_hex_color(hex: &str) -> Option<gpui::Hsla> {
+    let hex = hex.trim().trim_start_matches('#');
+    if hex.len() != 6 {
+        return None;
+    }
+    let value = u32::from_str_radix(hex, 16).ok()?;
+    Some(rgb(value).into())
+}
+
+fn identifier_at(source: &str, offset: usize) -> Option<String> {
+    if source.is_empty() {
+        return None;
+    }
+    let offset = offset.min(source.len());
+    let bytes = source.as_bytes();
+    let mut start = offset;
+    while start > 0 {
+        let ch = bytes[start - 1] as char;
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '.' {
+            start -= 1;
+        } else {
+            break;
         }
+    }
+    let mut end = offset;
+    while end < bytes.len() {
+        let ch = bytes[end] as char;
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '.' {
+            end += 1;
+        } else {
+            break;
+        }
+    }
+    if start == end {
+        None
+    } else {
+        Some(source[start..end].to_string())
     }
 }
 
@@ -2157,6 +2451,20 @@ impl Render for RgideApp {
                     this.toggle_breakpoint_at_cursor(cx);
                 }
             }))
+            .on_action(cx.listener(|this, _: &SetBreakpointCondition, _, cx| {
+                let line = this.gutter_menu_line.get().unwrap_or_else(|| {
+                    this.active_editor()
+                        .map(|editor| editor.read(cx).cursor_position().line as usize)
+                        .unwrap_or(0)
+                });
+                this.gutter_menu_line.set(None);
+                this.begin_condition_prompt(line, cx);
+            }))
+            .on_action(cx.listener(|this, _: &UseInterpreter, _, cx| {
+                this.set_backend(Backend::Interpreter, cx)
+            }))
+            .on_action(cx.listener(|this, _: &UseLlvm, _, cx| this.set_backend(Backend::Llvm, cx)))
+            .on_action(cx.listener(|this, _: &UseWasm, _, cx| this.set_backend(Backend::Wasm, cx)))
             .on_action(cx.listener(|this, _: &ClearBreakpoints, _, cx| {
                 this.breakpoints.clear_all();
                 let _ = this.breakpoints.save();
@@ -2232,6 +2540,7 @@ impl Render for RgideApp {
                     .child(
                         h_flex()
                             .flex_1()
+                            .child(self.render_activity_bar(cx))
                             .child(self.render_explorer_slot(cx))
                             .when(self.show_explorer, |this| {
                                 this.child(self.render_explorer_handle(cx))
@@ -2245,6 +2554,9 @@ impl Render for RgideApp {
             )
             .when(self.settings_open, |this| {
                 this.child(self.render_settings_overlay(cx))
+            })
+            .when(self.condition_prompt.is_some(), |this| {
+                this.child(self.render_condition_prompt(cx))
             })
             .child(
                 StatusBar::new()
@@ -2266,6 +2578,272 @@ impl RgideApp {
         };
         let pos = editor.read(cx).cursor_position();
         format!("{}:{}", pos.line + 1, pos.character + 1)
+    }
+
+    fn refresh_watches(&mut self) {
+        let Some(session) = self.debug.clone() else {
+            return;
+        };
+        let frame = self.debug_stack.first().map(|frame| frame.id).unwrap_or(0);
+        self.watch_values = self
+            .watches
+            .iter()
+            .map(|expr| {
+                let value = session
+                    .evaluate(expr, frame, "watch")
+                    .unwrap_or_else(|err| err);
+                (expr.clone(), value)
+            })
+            .collect();
+    }
+
+    fn add_watch(&mut self, cx: &mut Context<Self>) {
+        let expr = self.watch_input.read(cx).value().trim().to_string();
+        if expr.is_empty() {
+            return;
+        }
+        if !self.watches.iter().any(|item| item == &expr) {
+            self.watches.push(expr);
+        }
+        if self.debug_stopped {
+            self.refresh_watches();
+        }
+        cx.notify();
+    }
+
+    fn evaluate_repl(&mut self, cx: &mut Context<Self>) {
+        let expr = self.repl_input.read(cx).value().trim().to_string();
+        if expr.is_empty() {
+            return;
+        }
+        let Some(session) = self.debug.clone() else {
+            self.repl_result = "Start debugging to evaluate.".into();
+            cx.notify();
+            return;
+        };
+        if !self.debug_stopped {
+            self.repl_result = "Pause the program to evaluate.".into();
+            cx.notify();
+            return;
+        }
+        let frame = self.debug_stack.first().map(|frame| frame.id).unwrap_or(0);
+        self.repl_result = match session.evaluate(&expr, frame, "repl") {
+            Ok(value) => {
+                if let Ok(vars) = session.variables(frame) {
+                    self.debug_vars = vars;
+                    self.expanded_vars.clear();
+                }
+                self.refresh_watches();
+                value
+            }
+            Err(err) => err,
+        };
+        cx.notify();
+    }
+
+    fn toggle_variable(&mut self, reference: i64, cx: &mut Context<Self>) {
+        if reference <= 0 {
+            return;
+        }
+        if self.expanded_vars.contains_key(&reference) {
+            self.expanded_vars.remove(&reference);
+        } else if let Some(session) = &self.debug {
+            match session.variables_ref(reference) {
+                Ok(children) => {
+                    self.expanded_vars.insert(reference, children);
+                }
+                Err(err) => self.status = err,
+            }
+        }
+        cx.notify();
+    }
+
+    fn render_activity_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut bar = v_flex()
+            .id("activity-bar")
+            .w(px(48.))
+            .h_full()
+            .flex_none()
+            .overflow_hidden()
+            .bg(cx.theme().sidebar)
+            .border_r_1()
+            .border_color(cx.theme().border)
+            .py_1()
+            .gap_1()
+            .items_center();
+        for view in panels::builtin_views() {
+            let selected = self.activity == *view;
+            let icon = match view {
+                ActivityView::Explorer => IconName::Folder,
+                ActivityView::SourceControl => IconName::Github,
+                ActivityView::Debug => IconName::Inspector,
+                ActivityView::Outline => IconName::BookOpen,
+                ActivityView::Extensions => IconName::Bot,
+                ActivityView::Settings => IconName::Settings,
+            };
+            bar = bar.child(
+                div()
+                    .w(px(48.))
+                    .flex()
+                    .justify_center()
+                    .when(selected, |this| {
+                        this.border_l_2().border_color(cx.theme().primary)
+                    })
+                    .child(
+                        Button::new(view.id())
+                            .ghost()
+                            .cursor_pointer()
+                            .small()
+                            .icon(icon)
+                            .tooltip(view.label())
+                            .when(selected, |this| this.primary())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.activity = *view;
+                                this.show_explorer = true;
+                                if *view == ActivityView::SourceControl {
+                                    this.refresh_git(cx);
+                                }
+                                if *view == ActivityView::Outline {
+                                    this.reload_project_views();
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+        bar
+    }
+
+    fn render_side_panel(
+        &self,
+        title: &str,
+        body: impl IntoElement,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        v_flex()
+            .w(px(self.explorer_width))
+            .h_full()
+            .bg(cx.theme().sidebar)
+            .text_color(cx.theme().sidebar_foreground)
+            .child(div().px_2().py_1().text_xs().child(title.to_string()))
+            .child(div().flex_1().overflow_hidden().child(body))
+            .into_any_element()
+    }
+
+    fn render_outline(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let text = self
+            .workspace
+            .active_tab()
+            .map(|tab| tab.current_text.clone())
+            .unwrap_or_default();
+        let path = self.workspace.active_tab().map(|tab| tab.path.clone());
+        let items = outline::outline(&text);
+        let colors = mod_blocks::assigned_colors(&mod_blocks::module_names(&text), &self.settings);
+        let mut list = v_flex()
+            .id("outline-list")
+            .gap_1()
+            .px_2()
+            .overflow_y_scroll();
+        if items.is_empty() {
+            list = list.child(
+                div()
+                    .text_xs()
+                    .child("No modules or functions in this file."),
+            );
+        }
+        for (ix, item) in items.into_iter().enumerate() {
+            let line = item.line as u32;
+            let target = path.clone();
+            let color = if item.kind == OutlineKind::Module {
+                colors.get(&item.name).cloned().unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let label = match item.kind {
+                OutlineKind::Module => format!("mod {}", item.name),
+                OutlineKind::Function => format!("fn {}", item.name),
+            };
+            let mut row = div()
+                .id(("outline", ix))
+                .pl(px(16.0 * item.depth as f32))
+                .py_1()
+                .cursor_pointer()
+                .rounded(cx.theme().radius)
+                .hover(|this| this.bg(cx.theme().muted))
+                .child(label);
+            if let Some(hex) = parse_hex_color(&color) {
+                row = row.text_color(hex);
+            }
+            list = list.child(row.on_click(cx.listener(move |this, _, window, cx| {
+                if let Some(path) = target.clone() {
+                    this.jump_to(path, line, 0, window, cx);
+                }
+            })));
+        }
+        v_flex().size_full().child(list.flex_1()).child(
+            div().px_2().py_1().child(
+                Button::new("open-module-graph")
+                    .ghost()
+                    .cursor_pointer()
+                    .small()
+                    .icon(IconName::Network)
+                    .label("Module graph")
+                    .tooltip("Open the module graph")
+                    .on_click(cx.listener(|this, _, _, cx| this.open_module_graph(cx))),
+            ),
+        )
+    }
+
+    fn render_extensions(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut body = v_flex()
+            .p_2()
+            .gap_1()
+            .child(div().text_sm().child("Extensions"))
+            .child(div().text_xs().child(
+                "Part 2 will load WebAssembly extensions that can register buttons and languages.",
+            ));
+        if self.extensions.buttons.is_empty() && self.extensions.languages.is_empty() {
+            body = body.child(div().text_xs().child("No extensions installed."));
+        }
+        for button in &self.extensions.buttons {
+            body = body.child(div().text_sm().child(button.label.clone()));
+        }
+        let _ = cx;
+        body
+    }
+
+    fn render_settings_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex()
+            .p_2()
+            .gap_2()
+            .child(
+                Button::new("side-settings")
+                    .ghost()
+                    .cursor_pointer()
+                    .small()
+                    .label("Open settings")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.settings_open = true;
+                        cx.notify();
+                    })),
+            )
+            .child(div().text_xs().child("Run configuration"))
+            .child(
+                Button::new("side-backend")
+                    .ghost()
+                    .cursor_pointer()
+                    .small()
+                    .dropdown_caret(true)
+                    .label(format!(
+                        "Backend: {}",
+                        self.run_configs
+                            .active_config()
+                            .map(|config| config.backend.label())
+                            .unwrap_or("Interpreter")
+                    ))
+                    .dropdown_menu(Self::backend_menu),
+            )
+            .child(Input::new(&self.run_args).small())
     }
 
     fn render_toolbar(
@@ -2340,6 +2918,21 @@ impl RgideApp {
                     .tooltip("Run")
                     .disabled(!toolbar.run)
                     .on_click(cx.listener(|this, _, _, cx| this.run_active(cx))),
+            )
+            .child(
+                Button::new("run-backend")
+                    .ghost()
+                    .cursor_pointer()
+                    .small()
+                    .dropdown_caret(true)
+                    .label(
+                        self.run_configs
+                            .active_config()
+                            .map(|config| config.backend.label())
+                            .unwrap_or("Interpreter"),
+                    )
+                    .tooltip("Choose interpreter, LLVM, or Wasm")
+                    .dropdown_menu(Self::backend_menu),
             )
             .child(
                 Button::new("debug")
@@ -2542,7 +3135,33 @@ impl RgideApp {
             .on_drag(OutputResize, |_, _, _, cx| cx.new(|_| OutputResize))
     }
 
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
+        match self.activity {
+            ActivityView::Explorer => self.render_explorer_panel(cx).into_any_element(),
+            ActivityView::SourceControl => {
+                let body = self.render_git(cx).into_any_element();
+                self.render_side_panel("Source Control", body, cx)
+            }
+            ActivityView::Debug => {
+                let body = self.render_debug(cx).into_any_element();
+                self.render_side_panel("Debug", body, cx)
+            }
+            ActivityView::Outline => {
+                let body = self.render_outline(cx).into_any_element();
+                self.render_side_panel("Outline", body, cx)
+            }
+            ActivityView::Extensions => {
+                let body = self.render_extensions(cx).into_any_element();
+                self.render_side_panel("Extensions", body, cx)
+            }
+            ActivityView::Settings => {
+                let body = self.render_settings_panel(cx).into_any_element();
+                self.render_side_panel("Settings", body, cx)
+            }
+        }
+    }
+
+    fn render_explorer_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let view = cx.entity();
         let menu_view = view.clone();
         let git = self.git.clone();
@@ -2651,7 +3270,7 @@ impl RgideApp {
             .border_color(cx.theme().border)
             .overflow_x_hidden();
         for (ix, tab) in self.workspace.tabs.iter().enumerate() {
-            let active = self.workspace.active == Some(ix);
+            let active = !self.graph_active && self.workspace.active == Some(ix);
             row = row.child(
                 h_flex()
                     .id(("tab", ix))
@@ -2681,6 +3300,7 @@ impl RgideApp {
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.workspace.active = Some(ix);
+                        this.graph_active = false;
                         cx.notify();
                     }))
                     .context_menu({
@@ -2690,10 +3310,120 @@ impl RgideApp {
                     }),
             );
         }
+        if self.graph_tab {
+            row = row.child(
+                h_flex()
+                    .id("tab-module-graph")
+                    .px_2()
+                    .h_full()
+                    .gap_1()
+                    .items_center()
+                    .cursor_pointer()
+                    .when(self.graph_active, |this| this.bg(cx.theme().tab_active))
+                    .when(!self.graph_active, |this| {
+                        this.hover(|this| this.bg(cx.theme().accent))
+                    })
+                    .child(div().text_sm().child("Module graph"))
+                    .child(
+                        Button::new("close-module-graph")
+                            .ghost()
+                            .cursor_pointer()
+                            .small()
+                            .compact()
+                            .icon(IconName::Close)
+                            .tooltip("Close module graph")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.graph_tab = false;
+                                this.graph_active = false;
+                                cx.notify();
+                            })),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.graph_active = true;
+                        cx.notify();
+                    })),
+            );
+        }
         row
     }
 
+    fn render_module_graph(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (nodes, edges) = modgraph::layout_graph(&self.module_graph);
+        let edge_paint = edges.clone();
+        let mut canvas_area = div()
+            .id("module-graph")
+            .size_full()
+            .relative()
+            .overflow_hidden()
+            .bg(cx.theme().background)
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        for edge in &edge_paint {
+                            let start = bounds.origin + point(px(edge.x1), px(edge.y1));
+                            let end = bounds.origin + point(px(edge.x2), px(edge.y2));
+                            let mut builder = PathBuilder::stroke(px(1.5));
+                            builder.move_to(start);
+                            builder.line_to(end);
+                            if let Ok(path) = builder.build() {
+                                window.paint_path(path, rgb(0x94a3b8));
+                            }
+                            let mut arrow = PathBuilder::fill();
+                            arrow.move_to(end);
+                            arrow.line_to(point(end.x - px(8.), end.y - px(4.)));
+                            arrow.line_to(point(end.x - px(8.), end.y + px(4.)));
+                            arrow.line_to(end);
+                            if let Ok(path) = arrow.build() {
+                                window.paint_path(path, rgb(0x94a3b8));
+                            }
+                        }
+                    },
+                )
+                .absolute()
+                .size_full(),
+            );
+        if nodes.is_empty() {
+            canvas_area = canvas_area.child(
+                div()
+                    .p_4()
+                    .text_sm()
+                    .child("Open a folder to graph module imports."),
+            );
+        }
+        for (ix, node) in nodes.into_iter().enumerate() {
+            let path = node.path.clone();
+            canvas_area = canvas_area.child(
+                div()
+                    .id(("graph-node", ix))
+                    .absolute()
+                    .left(px(node.x))
+                    .top(px(node.y))
+                    .w(px(GRAPH_NODE_WIDTH))
+                    .h(px(GRAPH_NODE_HEIGHT))
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .rounded(cx.theme().radius)
+                    .bg(cx.theme().sidebar)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .hover(|this| this.bg(cx.theme().accent))
+                    .child(div().text_sm().child(node.id))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_path(path.clone(), window, cx);
+                    })),
+            );
+        }
+        canvas_area
+    }
+
     fn render_editor(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.graph_active {
+            return self.render_module_graph(cx).into_any_element();
+        }
         if let Some(editor) = self.active_editor() {
             let menu_editor = editor.clone();
             let menu_line = self.gutter_menu_line.clone();
@@ -2841,6 +3571,7 @@ impl RgideApp {
                     .context_menu(move |menu, _, _| {
                         menu_line.set(Some(line));
                         menu.menu("Toggle Breakpoint", Box::new(ToggleBreakpoint))
+                            .menu("Set Condition", Box::new(SetBreakpointCondition))
                             .menu("Clear All Breakpoints", Box::new(ClearBreakpoints))
                     }),
             );
@@ -2875,22 +3606,11 @@ impl RgideApp {
                             })),
                     )
                     .child(
-                        Button::new("tab-git")
-                            .ghost()
-                            .cursor_pointer()
-                            .small()
-                            .label("Source Control")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.bottom_tab = BottomTab::Git;
-                                this.refresh_git(cx);
-                                cx.notify();
-                            })),
-                    )
-                    .child(
                         Button::new("tab-debug")
                             .ghost()
                             .cursor_pointer()
                             .small()
+                            .icon(IconName::Inspector)
                             .label("Debug")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.bottom_tab = BottomTab::Debug;
@@ -2900,8 +3620,7 @@ impl RgideApp {
             )
             .child(match self.bottom_tab {
                 BottomTab::Terminal => self.render_terminal(cx).into_any_element(),
-                BottomTab::Git => self.render_git(cx).into_any_element(),
-                BottomTab::Debug => self.render_debug(cx).into_any_element(),
+                BottomTab::Debug => self.render_debug_console(cx).into_any_element(),
             })
     }
 
@@ -2959,54 +3678,239 @@ impl RgideApp {
         if self.debug_vars.is_empty() {
             vars = vars.child(div().text_xs().child("No variables"));
         }
-        for var in &self.debug_vars {
-            vars = vars.child(
-                div()
-                    .text_sm()
-                    .child(format!("{} = {}  {}", var.name, var.value, var.ty)),
-            );
+        for (ix, var) in self.debug_vars.iter().enumerate() {
+            vars = vars.child(self.render_variable(ix, var, 0, cx));
         }
-        h_flex()
-            .size_full()
-            .child(
-                v_flex()
-                    .flex_1()
-                    .h_full()
-                    .child(
-                        div()
-                            .id("debug-output")
-                            .flex_1()
-                            .px_2()
-                            .overflow_y_scroll()
-                            .font_family(cx.theme().mono_font_family.clone())
-                            .text_sm()
-                            .child(if self.debug_output.is_empty() {
-                                "Debug output appears here.".to_string()
+        let mut watches = v_flex().gap_1().child(div().text_xs().child("Watch"));
+        for (expr, value) in &self.watch_values {
+            watches = watches.child(div().text_sm().child(format!("{expr} = {value}")));
+        }
+        watches = watches.child(
+            h_flex()
+                .gap_1()
+                .child(div().flex_1().child(Input::new(&self.watch_input).small()))
+                .child(
+                    Button::new("add-watch")
+                        .ghost()
+                        .cursor_pointer()
+                        .small()
+                        .label("Add")
+                        .on_click(cx.listener(|this, _, _, cx| this.add_watch(cx))),
+                ),
+        );
+        let mut breaks = v_flex().gap_1().child(div().text_xs().child("Breakpoints"));
+        let mut ix = 0usize;
+        for (file, lines) in &self.breakpoints.files {
+            for line in lines {
+                let path = PathBuf::from(file);
+                let enabled = self.breakpoints.enabled(&path, *line);
+                let condition = self.breakpoints.condition(&path, *line).unwrap_or_default();
+                let name = self.breakpoint_label(&path);
+                let line_no = *line;
+                let toggle_path = path.clone();
+                let remove_path = path.clone();
+                breaks = breaks.child(
+                    h_flex()
+                        .gap_1()
+                        .child(
+                            Button::new(("bp-enable", ix))
+                                .ghost()
+                                .cursor_pointer()
+                                .small()
+                                .label(if enabled { "On" } else { "Off" })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.breakpoints
+                                        .set_enabled(&toggle_path, line_no, !enabled);
+                                    let _ = this.breakpoints.save();
+                                    cx.notify();
+                                })),
+                        )
+                        .child(div().text_xs().child(format!(
+                            "{name}:{}{}",
+                            line_no + 1,
+                            if condition.is_empty() {
+                                String::new()
                             } else {
-                                self.debug_output.clone()
-                            }),
-                    )
-                    .child(
-                        h_flex()
-                            .px_2()
-                            .py_1()
-                            .gap_1()
-                            .child(div().text_sm().child(">"))
-                            .child(div().flex_1().child(Input::new(&self.term_input).small())),
-                    ),
-            )
+                                format!(" if {condition}")
+                            }
+                        )))
+                        .child(
+                            Button::new(("bp-remove", ix))
+                                .ghost()
+                                .cursor_pointer()
+                                .small()
+                                .label("Remove")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.breakpoints.remove(&remove_path, line_no);
+                                    let _ = this.breakpoints.save();
+                                    cx.notify();
+                                })),
+                        ),
+                );
+                ix += 1;
+            }
+        }
+        let caps = if self.debug.is_none() {
+            "Start debugging to inspect the program."
+        } else if self.debug_caps.conditional_breakpoints {
+            "Conditional breakpoints are available."
+        } else {
+            "This compiler pauses on every breakpoint. Conditions are saved for a newer adapter."
+        };
+        v_flex()
+            .id("debug-panel")
+            .size_full()
+            .px_2()
+            .gap_2()
+            .overflow_y_scroll()
+            .child(div().text_xs().child(caps))
+            .child(stack)
+            .child(vars)
+            .child(watches)
+            .child(breaks)
+    }
+
+    fn breakpoint_label(&self, path: &Path) -> String {
+        if let Some(root) = &self.workspace.root {
+            if let Ok(relative) = path.strip_prefix(root) {
+                return relative.display().to_string();
+            }
+        }
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("file")
+            .to_string()
+    }
+
+    fn render_debug_console(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex()
+            .flex_1()
             .child(
-                v_flex()
-                    .id("debug-inspect")
-                    .w(px(280.))
-                    .h_full()
+                div()
+                    .id("debug-output")
+                    .flex_1()
                     .px_2()
                     .overflow_y_scroll()
-                    .border_l_1()
-                    .border_color(cx.theme().border)
-                    .child(stack)
-                    .child(vars),
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_sm()
+                    .child(if self.debug_output.is_empty() {
+                        "Debug output appears here.".to_string()
+                    } else {
+                        self.debug_output.clone()
+                    }),
             )
+            .when(!self.repl_result.is_empty(), |this| {
+                this.child(
+                    div()
+                        .px_2()
+                        .text_sm()
+                        .child(format!("=> {}", self.repl_result)),
+                )
+            })
+            .child(
+                h_flex()
+                    .px_2()
+                    .py_1()
+                    .gap_1()
+                    .child(div().text_sm().child(if self.debug_waiting_input {
+                        ">"
+                    } else {
+                        "eval"
+                    }))
+                    .child(div().flex_1().child(if self.debug_waiting_input {
+                        Input::new(&self.term_input).small().into_any_element()
+                    } else {
+                        Input::new(&self.repl_input).small().into_any_element()
+                    }))
+                    .when(!self.debug_waiting_input, |this| {
+                        this.child(
+                            Button::new("eval-repl")
+                                .ghost()
+                                .cursor_pointer()
+                                .small()
+                                .label("Eval")
+                                .disabled(!self.debug_stopped)
+                                .on_click(cx.listener(|this, _, _, cx| this.evaluate_repl(cx))),
+                        )
+                    }),
+            )
+    }
+
+    fn render_condition_prompt(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let line = self.condition_prompt.unwrap_or(0) + 1;
+        div()
+            .id("condition-prompt")
+            .absolute()
+            .top(px(72.))
+            .right(px(16.))
+            .w(px(320.))
+            .p_3()
+            .bg(cx.theme().background)
+            .border_1()
+            .border_color(cx.theme().border)
+            .rounded(cx.theme().radius)
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(div().text_sm().child(format!("Condition for line {line}")))
+                    .child(Input::new(&self.condition_input).small())
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .child(
+                                Button::new("apply-condition")
+                                    .primary()
+                                    .cursor_pointer()
+                                    .small()
+                                    .label("Apply")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.apply_condition_prompt(cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("cancel-condition")
+                                    .ghost()
+                                    .cursor_pointer()
+                                    .small()
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.condition_prompt = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+    }
+
+    fn render_variable(
+        &self,
+        ix: usize,
+        var: &Variable,
+        depth: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let reference = var.variables_reference;
+        let mut block = v_flex().child(
+            div()
+                .id(("var", ix + depth * 1000))
+                .pl(px(8.0 * depth as f32))
+                .cursor_pointer()
+                .text_sm()
+                .child(format!(
+                    "{}{} = {}  {}",
+                    if reference > 0 { "▸ " } else { "" },
+                    var.name,
+                    var.value,
+                    var.ty
+                ))
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle_variable(reference, cx))),
+        );
+        if let Some(children) = self.expanded_vars.get(&reference) {
+            for (child_ix, child) in children.iter().enumerate() {
+                block = block.child(self.render_variable(child_ix, child, depth + 1, cx));
+            }
+        }
+        block.into_any_element()
     }
 
     fn render_git(&self, cx: &mut Context<Self>) -> impl IntoElement {

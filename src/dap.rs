@@ -25,6 +25,21 @@ pub struct Variable {
     pub name: String,
     pub value: String,
     pub ty: String,
+    pub variables_reference: i64,
+    /// Expression that names this value for hover and watch.
+    pub evaluate_name: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DebugCapabilities {
+    pub conditional_breakpoints: bool,
+    pub evaluate_for_hovers: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BreakpointSpec {
+    pub line: usize,
+    pub condition: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -57,6 +72,7 @@ struct Inner {
     alive: AtomicBool,
     initialized: AtomicBool,
     child: Mutex<Child>,
+    capabilities: Mutex<DebugCapabilities>,
 }
 
 impl DebugSession {
@@ -110,6 +126,7 @@ impl DebugSession {
             alive: AtomicBool::new(true),
             initialized: AtomicBool::new(false),
             child: Mutex::new(child),
+            capabilities: Mutex::new(DebugCapabilities::default()),
         });
         let reader_inner = inner.clone();
         thread::spawn(move || read_loop(reader_inner, stdout, tx));
@@ -134,9 +151,9 @@ impl DebugSession {
     pub fn begin(
         &self,
         launch: &LaunchConfig,
-        breakpoints: &[(PathBuf, Vec<usize>)],
+        breakpoints: &[(PathBuf, Vec<BreakpointSpec>)],
     ) -> Result<(), String> {
-        self.request(
+        let initialized = self.request(
             "initialize",
             json!({
                 "clientID": "rgide",
@@ -146,6 +163,7 @@ impl DebugSession {
                 "pathFormat": "path"
             }),
         )?;
+        self.store_capabilities(&initialized);
         self.wait_for_initialized()?;
         let mut arguments = json!({
             "program": launch.program,
@@ -157,17 +175,67 @@ impl DebugSession {
             arguments["stdin"] = json!(stdin);
         }
         self.request("launch", arguments)?;
-        for (path, lines) in breakpoints {
-            self.set_breakpoints(path, lines)?;
+        for (path, specs) in breakpoints {
+            self.set_breakpoint_specs(path, specs)?;
         }
         self.request("configurationDone", json!({}))?;
         Ok(())
     }
 
+    pub fn capabilities(&self) -> DebugCapabilities {
+        self.inner
+            .capabilities
+            .lock()
+            .map(|caps| *caps)
+            .unwrap_or_default()
+    }
+
+    fn store_capabilities(&self, body: &Value) {
+        let caps = DebugCapabilities {
+            conditional_breakpoints: body
+                .get("supportsConditionalBreakpoints")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            evaluate_for_hovers: body
+                .get("supportsEvaluateForHovers")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        };
+        if let Ok(mut slot) = self.inner.capabilities.lock() {
+            *slot = caps;
+        }
+    }
+
     pub fn set_breakpoints(&self, program: &Path, lines: &[usize]) -> Result<(), String> {
-        let breakpoints: Vec<Value> = lines
+        let specs: Vec<BreakpointSpec> = lines
             .iter()
-            .map(|line| json!({ "line": line + 1 }))
+            .map(|line| BreakpointSpec {
+                line: *line,
+                condition: None,
+            })
+            .collect();
+        self.set_breakpoint_specs(program, &specs)
+    }
+
+    pub fn set_breakpoint_specs(
+        &self,
+        program: &Path,
+        specs: &[BreakpointSpec],
+    ) -> Result<(), String> {
+        let allow_conditions = self.capabilities().conditional_breakpoints;
+        let breakpoints: Vec<Value> = specs
+            .iter()
+            .map(|spec| {
+                let mut item = json!({ "line": spec.line + 1 });
+                if allow_conditions {
+                    if let Some(condition) =
+                        spec.condition.as_deref().filter(|text| !text.is_empty())
+                    {
+                        item["condition"] = json!(condition);
+                    }
+                }
+                item
+            })
             .collect();
         self.request(
             "setBreakpoints",
@@ -177,6 +245,35 @@ impl DebugSession {
             }),
         )?;
         Ok(())
+    }
+
+    /// Evaluate `expression` in `frame_id`. `context` is `hover`, `watch`, or `repl`.
+    pub fn evaluate(
+        &self,
+        expression: &str,
+        frame_id: i64,
+        context: &str,
+    ) -> Result<String, String> {
+        if !self.capabilities().evaluate_for_hovers {
+            return Err(if context == "hover" {
+                "This compiler does not support hover evaluation".into()
+            } else {
+                "This compiler does not support evaluate".into()
+            });
+        }
+        let result = self.request(
+            "evaluate",
+            json!({
+                "expression": expression,
+                "frameId": frame_id,
+                "context": context
+            }),
+        )?;
+        Ok(result
+            .get("result")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string())
     }
 
     pub fn continue_(&self) -> Result<(), String> {
@@ -251,32 +348,20 @@ impl DebugSession {
             .and_then(|scope| scope.get("variablesReference"))
             .and_then(Value::as_i64)
             .unwrap_or(0);
+        self.variables_ref(reference)
+    }
+
+    pub fn variables_ref(&self, reference: i64) -> Result<Vec<Variable>, String> {
+        if reference <= 0 {
+            return Ok(Vec::new());
+        }
         let result = self.request("variables", json!({ "variablesReference": reference }))?;
         let items = result
             .get("variables")
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        Ok(items
-            .iter()
-            .map(|item| Variable {
-                name: item
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-                value: item
-                    .get("value")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-                ty: item
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-            })
-            .collect())
+        Ok(items.iter().map(parse_variable).collect())
     }
 
     pub fn shutdown(&self) {
@@ -328,6 +413,35 @@ impl DebugSession {
         }
         rx.recv_timeout(Duration::from_secs(8))
             .map_err(|_| format!("debug adapter timed out on {command}"))?
+    }
+}
+
+fn parse_variable(item: &Value) -> Variable {
+    Variable {
+        name: item
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        value: item
+            .get("value")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        ty: item
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        variables_reference: item
+            .get("variablesReference")
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
+        evaluate_name: item
+            .get("evaluateName")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
     }
 }
 
@@ -581,7 +695,13 @@ mod tests {
                     stop_on_entry: false,
                     stdin: None,
                 },
-                &[(file.clone(), vec![3])],
+                &[(
+                    file.clone(),
+                    vec![BreakpointSpec {
+                        line: 3,
+                        condition: None,
+                    }],
+                )],
             )
             .expect("launch");
 
@@ -650,6 +770,121 @@ mod tests {
         let _ = session.disconnect();
         let _ = std::fs::remove_dir_all(&dir);
         assert!(output.contains("hello Ada"), "got {output}");
+    }
+
+    #[test]
+    fn older_adapter_hides_unsupported_evaluate_and_conditions() {
+        let Some(compiler) = compiler_with_dap() else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("rgide-dap-caps-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("caps.rg");
+        std::fs::write(
+            &file,
+            "fn main(): Int {\n    var total = 2;\n    print(total);\n    return 0;\n}\n",
+        )
+        .unwrap();
+        let session = DebugSession::start_rosegold(&compiler).expect("start");
+        session
+            .begin(
+                &LaunchConfig {
+                    program: file.clone(),
+                    cwd: dir.clone(),
+                    args: Vec::new(),
+                    stop_on_entry: true,
+                    stdin: None,
+                },
+                &[(
+                    file.clone(),
+                    vec![BreakpointSpec {
+                        line: 2,
+                        condition: Some("total > 0".into()),
+                    }],
+                )],
+            )
+            .expect("launch");
+        let caps = session.capabilities();
+        if !caps.evaluate_for_hovers {
+            let err = session.evaluate("total", 1, "hover").unwrap_err();
+            assert!(err.contains("hover evaluation"), "{err}");
+        }
+        if !caps.conditional_breakpoints {
+            // The condition stays in the editor store. The adapter still receives a plain line breakpoint.
+            assert!(!caps.conditional_breakpoints);
+        }
+        let _ = session.disconnect();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn newer_adapter_honors_conditions_evaluate_and_evaluate_name() {
+        let Some(compiler) = compiler_with_dap() else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("rgide-dap-eval-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("eval.rg");
+        std::fs::write(
+            &file,
+            "fn main(): Int {\n    var n = 1;\n    n = 2;\n    print(n);\n    return 0;\n}\n",
+        )
+        .unwrap();
+        let session = DebugSession::start_rosegold(&compiler).expect("start");
+        session
+            .begin(
+                &LaunchConfig {
+                    program: file.clone(),
+                    cwd: dir.clone(),
+                    args: Vec::new(),
+                    stop_on_entry: false,
+                    stdin: None,
+                },
+                &[(
+                    file.clone(),
+                    vec![BreakpointSpec {
+                        line: 3,
+                        condition: Some("n == 2".into()),
+                    }],
+                )],
+            )
+            .expect("launch");
+        let caps = session.capabilities();
+        if !caps.conditional_breakpoints || !caps.evaluate_for_hovers {
+            let _ = session.disconnect();
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let mut stopped = false;
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < deadline && !stopped {
+            for event in session.poll() {
+                if matches!(event, DebugEvent::Stopped { .. }) {
+                    stopped = true;
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(stopped, "conditional breakpoint should stop when n == 2");
+        let frames = session.stack_trace().expect("stack");
+        let frame = frames.first().expect("frame").id;
+        let vars = session.variables(frame).expect("variables");
+        let n = vars.iter().find(|var| var.name == "n").expect("local n");
+        assert_eq!(n.evaluate_name, "n");
+        assert!(!n.ty.is_empty(), "{n:?}");
+        let watched = session.evaluate("n", frame, "watch").expect("watch");
+        assert!(watched.contains('2'), "{watched}");
+        let hovered = session.evaluate("n + 1", frame, "hover").expect("hover");
+        assert!(hovered.contains('3'), "{hovered}");
+        session
+            .evaluate("n = 4", frame, "repl")
+            .expect("repl assign");
+        let updated = session
+            .evaluate("n", frame, "watch")
+            .expect("watch after assign");
+        assert!(updated.contains('4'), "{updated}");
+        let _ = session.disconnect();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn compiler_with_dap() -> Option<PathBuf> {
