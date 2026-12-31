@@ -430,8 +430,6 @@ impl RgideApp {
         self.settings_tab = true;
         self.settings_active = true;
         self.graph_active = false;
-        self.activity = ActivityView::Settings;
-        self.show_explorer = true;
         let value = self
             .settings
             .compiler_path
@@ -2829,7 +2827,11 @@ impl RgideApp {
             .gap_1()
             .items_center();
         for view in panels::builtin_views() {
-            let selected = self.activity == *view;
+            let selected = if *view == ActivityView::Settings {
+                self.settings_active
+            } else {
+                self.activity == *view && !self.settings_active
+            };
             let icon = match view {
                 ActivityView::Explorer => IconName::Folder,
                 ActivityView::SourceControl => IconName::Github,
@@ -2855,17 +2857,18 @@ impl RgideApp {
                             .tooltip(view.label())
                             .when(selected, |this| this.primary())
                             .on_click(cx.listener(move |this, _, window, cx| {
+                                if *view == ActivityView::Settings {
+                                    this.open_settings_tab(window, cx);
+                                    return;
+                                }
                                 this.activity = *view;
                                 this.show_explorer = true;
+                                this.settings_active = false;
                                 if *view == ActivityView::SourceControl {
                                     this.refresh_git(cx);
                                 }
                                 if *view == ActivityView::Outline {
                                     this.reload_project_views();
-                                }
-                                if *view == ActivityView::Settings {
-                                    this.open_settings_tab(window, cx);
-                                    return;
                                 }
                                 cx.notify();
                             })),
@@ -3112,23 +3115,6 @@ impl RgideApp {
             body = body.child(row);
         }
         body
-    }
-
-    fn render_settings_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        v_flex()
-            .p_2()
-            .gap_2()
-            .child(div().text_sm().child("Settings open in an editor tab."))
-            .child(
-                Button::new("side-settings")
-                    .ghost()
-                    .cursor_pointer()
-                    .small()
-                    .label("Open settings tab")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_settings_tab(window, cx);
-                    })),
-            )
     }
 
     fn render_toolbar(
@@ -3455,10 +3441,7 @@ impl RgideApp {
                 let body = self.render_extensions(cx).into_any_element();
                 self.render_side_panel("Extensions", body, cx)
             }
-            ActivityView::Settings => {
-                let body = self.render_settings_panel(cx).into_any_element();
-                self.render_side_panel("Settings", body, cx)
-            }
+            ActivityView::Settings => self.render_explorer_panel(cx).into_any_element(),
         }
     }
 
@@ -4572,6 +4555,7 @@ impl RgideApp {
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.activity = ActivityView::Extensions;
                                     this.show_explorer = true;
+                                    this.settings_active = false;
                                     cx.notify();
                                 })),
                         ),
