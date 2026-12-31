@@ -25,12 +25,17 @@ pub struct LspClient {
     inner: Arc<Inner>,
 }
 
+struct OpenDoc {
+    version: i32,
+    text: String,
+}
+
 struct Inner {
     stdin: Mutex<ChildStdin>,
     next_id: AtomicU64,
     pending: Mutex<HashMap<u64, Sender<Result<Value, String>>>>,
     diagnostics: Mutex<HashMap<String, Vec<Diagnostic>>>,
-    open_docs: Mutex<HashMap<String, i32>>,
+    open_docs: Mutex<HashMap<String, OpenDoc>>,
     capabilities: Mutex<ServerCapabilities>,
     alive: AtomicBool,
     child: Mutex<Child>,
@@ -178,9 +183,16 @@ impl LspClient {
             .open_docs
             .lock()
             .map_err(|_| "lsp lock poisoned".to_string())?;
-        if let Some(version) = docs.get_mut(&uri) {
-            *version += 1;
-            let version = *version;
+        if let Some(doc) = docs.get_mut(&uri) {
+            // Hover, completion, and formatting all ask to sync. Resending an
+            // unchanged buffer makes the server re-analyze the file on every
+            // request, which backs up hover while the pointer moves.
+            if doc.text == text {
+                return Ok(());
+            }
+            doc.version += 1;
+            doc.text = text.to_string();
+            let version = doc.version;
             drop(docs);
             self.notify(
                 "textDocument/didChange",
@@ -190,7 +202,13 @@ impl LspClient {
                 }),
             )
         } else {
-            docs.insert(uri.clone(), 1);
+            docs.insert(
+                uri.clone(),
+                OpenDoc {
+                    version: 1,
+                    text: text.to_string(),
+                },
+            );
             drop(docs);
             self.notify(
                 "textDocument/didOpen",
