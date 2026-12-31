@@ -128,6 +128,85 @@ pub fn module_id(root: &Path, path: &Path) -> String {
     parts.join(".")
 }
 
+/// Node placement for the visual module graph. Coordinates are in pixels.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlacedNode {
+    pub id: String,
+    pub path: PathBuf,
+    pub x: f32,
+    pub y: f32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlacedEdge {
+    pub x1: f32,
+    pub y1: f32,
+    pub x2: f32,
+    pub y2: f32,
+}
+
+pub const GRAPH_NODE_WIDTH: f32 = 148.0;
+pub const GRAPH_NODE_HEIGHT: f32 = 34.0;
+
+/// Place modules in columns. Importers sit left of the modules they import.
+pub fn layout_graph(graph: &ModuleGraph) -> (Vec<PlacedNode>, Vec<PlacedEdge>) {
+    let mut column: BTreeMap<String, usize> = graph
+        .nodes
+        .iter()
+        .map(|node| (node.id.clone(), 0usize))
+        .collect();
+    for _ in 0..graph.nodes.len().max(1) {
+        let mut changed = false;
+        for edge in &graph.edges {
+            let from = column.get(&edge.from).copied().unwrap_or(0);
+            let next = from + 1;
+            if column.get(&edge.to).copied().unwrap_or(0) < next {
+                column.insert(edge.to.clone(), next);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut rows: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut placed = Vec::new();
+    let mut centers = BTreeMap::new();
+    for node in &graph.nodes {
+        let col = column.get(&node.id).copied().unwrap_or(0);
+        let row = rows.entry(col).or_insert(0);
+        let x = 24.0 + col as f32 * (GRAPH_NODE_WIDTH + 72.0);
+        let y = 24.0 + *row as f32 * (GRAPH_NODE_HEIGHT + 22.0);
+        *row += 1;
+        centers.insert(
+            node.id.clone(),
+            (x + GRAPH_NODE_WIDTH, y + GRAPH_NODE_HEIGHT / 2.0, x, y),
+        );
+        placed.push(PlacedNode {
+            id: node.id.clone(),
+            path: node.path.clone(),
+            x,
+            y,
+        });
+    }
+    let mut edges = Vec::new();
+    for edge in &graph.edges {
+        let Some(from) = centers.get(&edge.from) else {
+            continue;
+        };
+        let Some(to) = centers.get(&edge.to) else {
+            continue;
+        };
+        edges.push(PlacedEdge {
+            x1: from.0,
+            y1: from.1,
+            x2: to.2,
+            y2: to.3 + GRAPH_NODE_HEIGHT / 2.0,
+        });
+    }
+    (placed, edges)
+}
+
 fn collect_rg(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -185,5 +264,15 @@ mod tests {
             found.iter().any(|item| item == "src.util.greet"),
             "{found:?}"
         );
+    }
+
+    #[test]
+    fn layout_puts_imported_modules_to_the_right() {
+        let graph = project_graph(Path::new("examples/sample"));
+        let (nodes, edges) = layout_graph(&graph);
+        let main = nodes.iter().find(|node| node.id == "main").unwrap();
+        let add = nodes.iter().find(|node| node.id == "src.math.add").unwrap();
+        assert!(add.x > main.x, "main at {}, add at {}", main.x, add.x);
+        assert!(edges.iter().any(|edge| edge.x2 > edge.x1));
     }
 }

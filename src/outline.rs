@@ -97,4 +97,14 @@ mod tests {
         assert!(items.iter().any(|item| item.kind == OutlineKind::Module));
         assert!(items.iter().any(|item| item.kind == OutlineKind::Function));
     }
+
+    #[test]
+    fn nested_module_stays_under_its_parent() {
+        let source = std::fs::read_to_string("examples/sample/mods.rg").unwrap();
+        let items = outline(&source);
+        let inner = items.iter().find(|item| item.name == "inner").unwrap();
+        let twice = items.iter().find(|item| item.name == "twice").unwrap();
+        assert_eq!(inner.depth, 1, "{items:?}");
+        assert_eq!(twice.depth, 2, "{items:?}");
+    }
 }
