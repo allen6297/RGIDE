@@ -5,6 +5,7 @@ pub mod breakpoints;
 pub mod compiler;
 pub mod dap;
 pub mod explorer;
+pub mod ext;
 pub mod file_tree;
 pub mod git;
 pub mod grammar;

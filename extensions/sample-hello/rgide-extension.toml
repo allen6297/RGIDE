@@ -1,0 +1,6 @@
+id = "sample-hello"
+name = "Sample Hello"
+version = "0.1.0"
+api = 1
+wasm = "sample_hello.wasm"
+description = "Adds an Insert greeting command, a toolbar button, an editor menu item, and the Notes language for .note files."

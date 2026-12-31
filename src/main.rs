@@ -13,6 +13,9 @@ fn main() {
         .run(move |cx| {
             gpui_component::init(cx);
             register_rosegold();
+            rgide::ext::language::register_languages(
+                &rgide::ext::ExtensionCatalog::reload().languages(),
+            );
             Theme::change(ThemeMode::Dark, None, cx);
             cx.activate(true);
 

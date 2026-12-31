@@ -7,6 +7,7 @@ use crate::dap::{
     Variable, compiler_supports_dap, missing_adapter_message,
 };
 use crate::explorer::FolderExpansion;
+use crate::ext::ExtensionCatalog;
 use crate::file_tree::{self, FsNode};
 use crate::git::{self, FileStatus, GutterMark, RepoState};
 use crate::grammar::LANGUAGE_NAME;
@@ -17,7 +18,7 @@ use crate::lsp::client::{LspClient, diagnostic_char_range};
 use crate::mod_blocks::{self, DEFAULT_PALETTE};
 use crate::modgraph::{self, GRAPH_NODE_HEIGHT, GRAPH_NODE_WIDTH, ModuleGraph};
 use crate::outline::{self, OutlineKind};
-use crate::panels::{self, ActivityView, ExtensionRegistry};
+use crate::panels::{self, ActivityView};
 use crate::pos::lsp_to_char_position;
 use crate::run::run_cwd;
 use crate::runconfig::{self, Backend, RunConfigs};
@@ -83,6 +84,12 @@ actions!(
         UseWasm
     ]
 );
+
+#[derive(Clone, PartialEq, gpui::Action)]
+#[action(namespace = rgide, no_json)]
+pub struct RunExtensionCommand {
+    pub command: String,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BottomTab {
@@ -201,7 +208,7 @@ pub struct RgideApp {
     debug_stopped: bool,
     debug_waiting_input: bool,
     activity: ActivityView,
-    extensions: ExtensionRegistry,
+    extensions: ExtensionCatalog,
     run_configs: RunConfigs,
     run_args: Entity<InputState>,
     watch_input: Entity<InputState>,
@@ -286,7 +293,7 @@ impl RgideApp {
             debug_stopped: false,
             debug_waiting_input: false,
             activity: ActivityView::Explorer,
-            extensions: ExtensionRegistry::default(),
+            extensions: ExtensionCatalog::default(),
             run_configs: RunConfigs::default(),
             repl_result: String::new(),
             watches: Vec::new(),
@@ -332,6 +339,7 @@ impl RgideApp {
         app._subscriptions.push(tree_sub);
 
         app.refresh_compiler_status();
+        app.reload_extensions(cx);
         if let Some(folder) = launch.folder.clone() {
             app.open_folder_path(folder, window, cx);
         }
@@ -558,13 +566,15 @@ impl RgideApp {
         cx: &mut Context<Self>,
     ) -> Entity<EditorState> {
         let language = if file_tree::is_rosegold_file(&path) {
-            LANGUAGE_NAME
+            LANGUAGE_NAME.to_string()
+        } else if let Some(id) = self.extensions.language_for_path(&path) {
+            id
         } else {
-            "text"
+            "text".to_string()
         };
         let editor = cx.new(|cx| {
             EditorState::new(window, cx)
-                .language(language)
+                .language(language.as_str())
                 .line_number(true)
                 .indent_guides(true)
                 .folding(true)
@@ -2066,6 +2076,7 @@ fn editor_menu(
     editor: &Entity<EditorState>,
     menu_line: &Rc<std::cell::Cell<Option<usize>>>,
     rosegold: bool,
+    extension_items: &[(String, String)],
     cx: &App,
 ) -> gpui_component::native_menu::NativeMenu {
     let state = editor.read(cx);
@@ -2107,10 +2118,35 @@ fn editor_menu(
             .menu("Run", Box::new(Run))
             .menu("Debug", Box::new(Debug));
     }
+    if !extension_items.is_empty() {
+        menu = menu.separator();
+        for (label, command) in extension_items {
+            menu = menu.menu(
+                label.clone(),
+                Box::new(RunExtensionCommand {
+                    command: command.clone(),
+                }),
+            );
+        }
+    }
     menu
 }
 
-fn tab_menu(menu: PopupMenu, view: Entity<RgideApp>, ix: usize, path: PathBuf) -> PopupMenu {
+fn tab_menu(
+    mut menu: PopupMenu,
+    view: Entity<RgideApp>,
+    ix: usize,
+    path: PathBuf,
+    extension_items: Vec<(String, String)>,
+) -> PopupMenu {
+    for (label, command) in extension_items {
+        let view = view.clone();
+        menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
+            view.update(cx, |this, cx| {
+                this.run_extension_command(&command, window, cx);
+            });
+        }));
+    }
     menu.item(PopupMenuItem::new("Close").on_click({
         let view = view.clone();
         move |_, _, cx| {
@@ -2134,7 +2170,13 @@ fn tab_menu(menu: PopupMenu, view: Entity<RgideApp>, ix: usize, path: PathBuf) -
     }))
 }
 
-fn explorer_menu(menu: PopupMenu, view: Entity<RgideApp>, id: String, folder: bool) -> PopupMenu {
+fn explorer_menu(
+    menu: PopupMenu,
+    view: Entity<RgideApp>,
+    id: String,
+    folder: bool,
+    extension_items: Vec<(String, String)>,
+) -> PopupMenu {
     let path = PathBuf::from(&id);
     let rg = !folder && file_tree::is_rosegold_file(&path);
     let mut menu = menu
@@ -2212,6 +2254,14 @@ fn explorer_menu(menu: PopupMenu, view: Entity<RgideApp>, id: String, folder: bo
                     });
                 }
             }));
+    }
+    for (label, command) in extension_items {
+        let view = view.clone();
+        menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
+            view.update(cx, |this, cx| {
+                this.run_extension_command(&command, window, cx);
+            });
+        }));
     }
     menu
 }
@@ -2416,10 +2466,12 @@ impl Render for RgideApp {
             run_starting: self.run_starting,
             debugging: self.debug.is_some(),
         });
+        let titles = self.workspace.tab_titles();
         let title = self
             .workspace
-            .active_tab()
-            .map(|tab| format!("RGIDE — {}", tab.title()))
+            .active
+            .and_then(|ix| titles.get(ix))
+            .map(|tab| format!("RGIDE — {tab}"))
             .unwrap_or_else(|| "RGIDE".into());
         let branch = self.git.branch_label();
 
@@ -2465,6 +2517,11 @@ impl Render for RgideApp {
             }))
             .on_action(cx.listener(|this, _: &UseLlvm, _, cx| this.set_backend(Backend::Llvm, cx)))
             .on_action(cx.listener(|this, _: &UseWasm, _, cx| this.set_backend(Backend::Wasm, cx)))
+            .on_action(
+                cx.listener(|this, action: &RunExtensionCommand, window, cx| {
+                    this.run_extension_command(&action.command, window, cx);
+                }),
+            )
             .on_action(cx.listener(|this, _: &ClearBreakpoints, _, cx| {
                 this.breakpoints.clear_all();
                 let _ = this.breakpoints.save();
@@ -2794,21 +2851,162 @@ impl RgideApp {
         )
     }
 
+    fn reload_extensions(&mut self, cx: &mut Context<Self>) {
+        self.extensions = ExtensionCatalog::reload();
+        crate::ext::language::register_languages(&self.extensions.languages());
+        cx.notify();
+    }
+
+    fn prompt_install_extension(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Install extension folder".into()),
+        });
+        let view = cx.entity();
+        cx.spawn_in(window, async move |_, window| {
+            let path = rx.await.ok()?.ok()??.into_iter().next()?;
+            window
+                .update(|_window, cx| {
+                    view.update(cx, |this, cx| {
+                        match crate::ext::install::install_from(&path) {
+                            Ok(manifest) => {
+                                this.status = format!("Installed {}", manifest.name);
+                                this.reload_extensions(cx);
+                            }
+                            Err(err) => {
+                                this.status = err;
+                                cx.notify();
+                            }
+                        }
+                    });
+                })
+                .ok()
+        })
+        .detach();
+    }
+
+    fn run_extension_command(
+        &mut self,
+        command: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.workspace.active_tab() else {
+            self.status = "Open a file before running an extension command".into();
+            cx.notify();
+            return;
+        };
+        let document = tab.current_text.clone();
+        let path = tab.path.display().to_string();
+        match self.extensions.run_command(command, &document, &path) {
+            Ok((edited, status)) => {
+                if let Some(text) = edited {
+                    if let Some(editor) = self.active_editor() {
+                        editor.update(cx, |state, cx| {
+                            state.set_value(text.clone(), window, cx);
+                        });
+                    }
+                    if let Some(tab) = self.workspace.active_tab_mut() {
+                        tab.current_text = text;
+                    }
+                }
+                if let Some(status) = status {
+                    self.status = status;
+                } else {
+                    self.status = format!("Ran {command}");
+                }
+            }
+            Err(err) => self.status = err,
+        }
+        cx.notify();
+    }
+
     fn render_extensions(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut body = v_flex()
-            .p_2()
-            .gap_1()
-            .child(div().text_sm().child("Extensions"))
-            .child(div().text_xs().child(
-                "Part 2 will load WebAssembly extensions that can register buttons and languages.",
-            ));
-        if self.extensions.buttons.is_empty() && self.extensions.languages.is_empty() {
+        let mut body = v_flex().p_2().gap_2().child(
+            Button::new("install-extension")
+                .ghost()
+                .cursor_pointer()
+                .small()
+                .label("Install from folder")
+                .tooltip("Install an extension folder that contains rgide-extension.toml")
+                .on_click(
+                    cx.listener(|this, _, window, cx| this.prompt_install_extension(window, cx)),
+                ),
+        );
+        if self.extensions.extensions.is_empty() {
             body = body.child(div().text_xs().child("No extensions installed."));
         }
-        for button in &self.extensions.buttons {
-            body = body.child(div().text_sm().child(button.label.clone()));
+        for (ix, extension) in self.extensions.extensions.iter().enumerate() {
+            let id = extension.manifest.id.clone();
+            let enabled = extension.enabled;
+            let mut row = v_flex()
+                .gap_1()
+                .child(div().text_sm().child(format!(
+                    "{} {}",
+                    extension.manifest.name, extension.manifest.version
+                )))
+                .child(div().text_xs().child(extension.manifest.id.clone()));
+            if !extension.manifest.description.is_empty() {
+                row = row.child(
+                    div()
+                        .text_xs()
+                        .child(extension.manifest.description.clone()),
+                );
+            }
+            if let Some(error) = &extension.error {
+                row = row.child(div().text_xs().child(error.clone()));
+            } else if extension.enabled {
+                row = row.child(
+                    div()
+                        .text_xs()
+                        .child(crate::ext::registrations_summary(&extension.registrations)),
+                );
+            } else {
+                row = row.child(div().text_xs().child("Disabled"));
+            }
+            let enable_id = id.clone();
+            let remove_id = id.clone();
+            row = row.child(
+                h_flex()
+                    .gap_1()
+                    .child(
+                        Button::new(("ext-enable", ix))
+                            .ghost()
+                            .cursor_pointer()
+                            .small()
+                            .label(if enabled { "Disable" } else { "Enable" })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Err(err) =
+                                    crate::ext::install::set_enabled(&enable_id, !enabled)
+                                {
+                                    this.status = err;
+                                    cx.notify();
+                                    return;
+                                }
+                                this.reload_extensions(cx);
+                            })),
+                    )
+                    .child(
+                        Button::new(("ext-remove", ix))
+                            .ghost()
+                            .cursor_pointer()
+                            .small()
+                            .label("Remove")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Err(err) = crate::ext::install::remove(&remove_id) {
+                                    this.status = err;
+                                    cx.notify();
+                                    return;
+                                }
+                                this.status = format!("Removed {remove_id}");
+                                this.reload_extensions(cx);
+                            })),
+                    ),
+            );
+            body = body.child(row);
         }
-        let _ = cx;
         body
     }
 
@@ -2933,6 +3131,22 @@ impl RgideApp {
                     )
                     .tooltip("Choose interpreter, LLVM, or Wasm")
                     .dropdown_menu(Self::backend_menu),
+            )
+            .children(
+                self.extensions
+                    .toolbar_buttons()
+                    .into_iter()
+                    .map(|(id, label, command)| {
+                        Button::new(SharedString::from(format!("ext-btn-{id}")))
+                            .ghost()
+                            .cursor_pointer()
+                            .small()
+                            .label(label)
+                            .tooltip("Extension command")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.run_extension_command(&command, window, cx)
+                            }))
+                    }),
             )
             .child(
                 Button::new("debug")
@@ -3242,12 +3456,17 @@ impl RgideApp {
                 .h_full()
                 .context_menu({
                     let view = menu_view.clone();
-                    move |_, entry, menu, _, _| {
+                    move |_, entry, menu, _, cx| {
+                        let items = view
+                            .read(cx)
+                            .extensions
+                            .menu_items(rgide_ext_api::MenuTarget::Explorer);
                         explorer_menu(
                             menu,
                             view.clone(),
                             entry.item().id.to_string(),
                             entry.is_folder(),
+                            items,
                         )
                     }
                 }),
@@ -3269,8 +3488,10 @@ impl RgideApp {
             .border_b_1()
             .border_color(cx.theme().border)
             .overflow_x_hidden();
+        let titles = self.workspace.tab_titles();
         for (ix, tab) in self.workspace.tabs.iter().enumerate() {
             let active = !self.graph_active && self.workspace.active == Some(ix);
+            let title = titles.get(ix).cloned().unwrap_or_else(|| tab.title());
             row = row.child(
                 h_flex()
                     .id(("tab", ix))
@@ -3284,7 +3505,7 @@ impl RgideApp {
                         this.hover(|this| this.bg(cx.theme().accent))
                     })
                     .active(|this| this.opacity(0.8))
-                    .child(div().text_sm().child(tab.title()))
+                    .child(div().text_sm().child(title))
                     .child(
                         Button::new(("close", ix))
                             .ghost()
@@ -3306,7 +3527,13 @@ impl RgideApp {
                     .context_menu({
                         let view = cx.entity();
                         let path = tab.path.clone();
-                        move |menu, _, _| tab_menu(menu, view.clone(), ix, path.clone())
+                        move |menu, _, cx| {
+                            let items = view
+                                .read(cx)
+                                .extensions
+                                .menu_items(rgide_ext_api::MenuTarget::Tab);
+                            tab_menu(menu, view.clone(), ix, path.clone(), items)
+                        }
                     }),
             );
         }
@@ -3432,6 +3659,9 @@ impl RgideApp {
                 .active_tab()
                 .map(|tab| file_tree::is_rosegold_file(&tab.path))
                 .unwrap_or(false);
+            let extension_items = self
+                .extensions
+                .menu_items(rgide_ext_api::MenuTarget::Editor);
             h_flex()
                 .size_full()
                 .child(self.render_gutter(cx))
@@ -3444,7 +3674,14 @@ impl RgideApp {
                             .font_family(cx.theme().mono_font_family.clone())
                             .text_size(cx.theme().mono_font_size)
                             .context_menu(move |menu, _, cx| {
-                                editor_menu(menu, &menu_editor, &menu_line, rosegold, cx)
+                                editor_menu(
+                                    menu,
+                                    &menu_editor,
+                                    &menu_line,
+                                    rosegold,
+                                    &extension_items,
+                                    cx,
+                                )
                             }),
                     ),
                 )
