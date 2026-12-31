@@ -54,7 +54,7 @@ pub fn file_icon(path: &Path, folder: bool, expanded: bool) -> LucideIcon {
         }
         "md" | "markdown" | "txt" => LucideIcon::FileText,
         "json" | "toml" => LucideIcon::FileCode,
-        "png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" => LucideIcon::Image,
+        "png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" | "bmp" | "ico" => LucideIcon::Image,
         _ => LucideIcon::File,
     }
 }
