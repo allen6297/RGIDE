@@ -98,7 +98,25 @@ pub fn backend_args(
     args: &[String],
     wasm_out: &Path,
 ) -> Vec<String> {
+    backend_args_for(backend, file, args, wasm_out, None)
+}
+
+/// Same as [`backend_args`], but `fn_name` runs one function with `rosegold run --fn`.
+/// Function runs always use the interpreter. LLVM and Wasm keep their usual commands
+/// when no function is selected.
+pub fn backend_args_for(
+    backend: Backend,
+    file: &Path,
+    args: &[String],
+    wasm_out: &Path,
+    fn_name: Option<&str>,
+) -> Vec<String> {
     let file = file.to_string_lossy().into_owned();
+    if let Some(name) = fn_name {
+        let mut out = vec!["run".into(), "--fn".into(), name.into(), file];
+        out.extend(args.iter().cloned());
+        return out;
+    }
     match backend {
         Backend::Interpreter => {
             let mut out = vec!["run".into(), file];
@@ -165,6 +183,16 @@ mod tests {
         assert_eq!(
             backend_args(Backend::Interpreter, file, &args, Path::new("out.html")),
             vec!["run", "main.rg", "--fast"]
+        );
+        assert_eq!(
+            backend_args_for(
+                Backend::Llvm,
+                file,
+                &[],
+                Path::new("out.html"),
+                Some("util.ping")
+            ),
+            vec!["run", "--fn", "util.ping", "main.rg"]
         );
         assert_eq!(
             backend_args(Backend::Llvm, file, &args, Path::new("out.html")),

@@ -45,6 +45,26 @@ pub fn builtin_commands() -> &'static [CommandItem] {
             keys: "F5",
         },
         CommandItem {
+            id: "check",
+            title: "Check",
+            keys: "",
+        },
+        CommandItem {
+            id: "mobile-build",
+            title: "Mobile Build",
+            keys: "",
+        },
+        CommandItem {
+            id: "mobile-build-ios",
+            title: "Mobile Build iOS",
+            keys: "",
+        },
+        CommandItem {
+            id: "mobile-build-android",
+            title: "Mobile Build Android",
+            keys: "",
+        },
+        CommandItem {
             id: "debug",
             title: "Debug",
             keys: "Ctrl+F5",
@@ -176,6 +196,10 @@ mod tests {
         let ids: Vec<_> = builtin_commands().iter().map(|item| item.id).collect();
         for id in [
             "run",
+            "check",
+            "mobile-build",
+            "mobile-build-ios",
+            "mobile-build-android",
             "debug",
             "split-right",
             "split-down",

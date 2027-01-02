@@ -112,6 +112,15 @@
 (node_path) @string.special
 (unique_node) @string.special
 
+; Standard library modules, including std.view, std.os, std.sys, and ui platform crates.
+((identifier) @type
+  (#any-of? @type
+    "std" "math" "str" "collections" "io" "vec" "time" "path" "parsing"
+    "json" "csv" "toml" "yaml" "regex" "html" "ui" "view" "os" "sys"
+    "audio" "compress" "url" "http" "log"))
+((member_suffix (identifier) @type)
+  (#any-of? @type "windows" "macos" "linux" "web" "mobile"))
+
 ; `self` and `super` are anonymous tokens in the grammar, not named nodes.
 "self" @variable.special
 "super" @variable.special
@@ -137,6 +146,5 @@
   ","
   ";"
   ":"
-  "::"
   "."
 ] @punctuation.delimiter

@@ -65,7 +65,10 @@ fn collect_functions(
     text: &str,
     functions: &mut std::collections::HashMap<String, Vec<String>>,
 ) {
-    if node.kind() == "function_declaration" || node.kind() == "function_item" {
+    if node.kind() == "function_declaration"
+        || node.kind() == "function_item"
+        || node.kind() == "method_declaration"
+    {
         if let Some(name) = node.child_by_field_name("name") {
             let params = parameter_names(node, text);
             functions.insert(text[name.byte_range()].to_string(), params);
@@ -215,8 +218,26 @@ fn collect_arguments<'a>(node: tree_sitter::Node<'a>, args: &mut Vec<tree_sitter
     }
 }
 
+/// A function the gutter can run with `rosegold run --fn`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunnableFn {
+    /// Zero-based line of the definition.
+    pub line: usize,
+    /// Bare name, or `mod.fn` when the function is nested in a module.
+    pub name: String,
+}
+
 /// Lines whose `fn main` definition should show a run button. Zero-based.
 pub fn main_lines(text: &str) -> Vec<usize> {
+    runnable_functions(text)
+        .into_iter()
+        .map(|item| item.line)
+        .collect()
+}
+
+/// `main` and other functions with no required arguments, including nested modules.
+/// `@test` functions stay on the test runner and do not get a run button.
+pub fn runnable_functions(text: &str) -> Vec<RunnableFn> {
     let mut parser = tree_sitter::Parser::new();
     if parser.set_language(&grammar::language()).is_err() {
         return Vec::new();
@@ -224,23 +245,85 @@ pub fn main_lines(text: &str) -> Vec<usize> {
     let Some(tree) = parser.parse(text, None) else {
         return Vec::new();
     };
-    let mut lines = Vec::new();
-    find_main(tree.root_node(), text, &mut lines);
-    lines
+    let mut out = Vec::new();
+    collect_runnables(tree.root_node(), text, "", &mut out);
+    out
 }
 
-fn find_main(node: tree_sitter::Node, text: &str, lines: &mut Vec<usize>) {
+fn collect_runnables(node: tree_sitter::Node, text: &str, prefix: &str, out: &mut Vec<RunnableFn>) {
+    if node.kind() == "mod_declaration" {
+        let next = node
+            .child_by_field_name("name")
+            .map(|name| text[name.byte_range()].to_string())
+            .filter(|name| !name.is_empty())
+            .map(|name| {
+                if prefix.is_empty() {
+                    name
+                } else {
+                    format!("{prefix}.{name}")
+                }
+            })
+            .unwrap_or_else(|| prefix.to_string());
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            collect_runnables(child, text, &next, out);
+        }
+        return;
+    }
     if node.kind() == "function_declaration" || node.kind() == "function_item" {
-        if let Some(name) = node.child_by_field_name("name") {
-            if &text[name.byte_range()] == "main" {
-                lines.push(node.start_position().row);
+        if let Some(name_node) = node.child_by_field_name("name") {
+            let bare = text[name_node.byte_range()].to_string();
+            if !bare.is_empty() && !has_test_attribute(node, text) && required_args(node) == 0 {
+                let name = if prefix.is_empty() {
+                    bare
+                } else {
+                    format!("{prefix}.{bare}")
+                };
+                out.push(RunnableFn {
+                    line: node.start_position().row,
+                    name,
+                });
             }
         }
     }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        find_main(child, text, lines);
+        collect_runnables(child, text, prefix, out);
     }
+}
+
+fn has_test_attribute(node: tree_sitter::Node, text: &str) -> bool {
+    let mut cursor = node.walk();
+    node.children(&mut cursor).any(|child| {
+        child.kind() == "attribute"
+            && text[child.byte_range()]
+                .trim_start_matches('@')
+                .split('(')
+                .next()
+                .is_some_and(|name| name.trim() == "test")
+    })
+}
+
+fn required_args(function: tree_sitter::Node) -> usize {
+    let mut required = 0;
+    let mut cursor = function.walk();
+    for child in function.children(&mut cursor) {
+        if child.kind() != "parameters" && child.kind() != "parameter_list" {
+            continue;
+        }
+        let mut inner = child.walk();
+        for param in child.children(&mut inner) {
+            if !param.kind().contains("parameter") {
+                continue;
+            }
+            let mut parts = param.walk();
+            let has_default = param.children(&mut parts).any(|part| part.kind() == "=");
+            if !has_default {
+                required += 1;
+            }
+        }
+    }
+    required
 }
 
 #[cfg(test)]
@@ -279,5 +362,40 @@ mod tests {
             "expected parameter hints, got {labels:?}"
         );
         assert_eq!(main_lines(text), vec![3]);
+    }
+
+    #[test]
+    fn view_syntax_still_collects_hints_and_runnables() {
+        let text = "fn add(a: Int, b: Int): Int {\n    return a + b;\n}\nfn main() {\n    print(add(1, 2));\n    view.vstack(8) {\n        view.text(\"hi\");\n    };\n}\n";
+        let hints = syntax_hints(text);
+        let labels: Vec<String> = hints
+            .iter()
+            .map(|hint| match &hint.label {
+                InlayHintLabel::String(label) => label.clone(),
+                _ => String::new(),
+            })
+            .collect();
+        assert!(
+            labels.iter().any(|label| label == "a:") && labels.iter().any(|label| label == "b:"),
+            "view builder blocks should not hide parameter hints, got {labels:?}"
+        );
+        let runs = runnable_functions(text);
+        assert!(runs.iter().any(|item| item.name == "main"), "{runs:?}");
+        assert!(
+            !runs.iter().any(|item| item.name == "add"),
+            "functions with required arguments should not be runnable, got {runs:?}"
+        );
+    }
+
+    #[test]
+    fn nested_zero_arg_functions_use_dotted_names() {
+        let text = "mod util {\n    fn ping() {\n        print(1);\n    }\n    fn add(a: Int) {\n        print(a);\n    }\n}\nfn main() {}\n";
+        let runs = runnable_functions(text);
+        assert!(runs.iter().any(|item| item.name == "util.ping"), "{runs:?}");
+        assert!(
+            !runs.iter().any(|item| item.name.ends_with("add")),
+            "{runs:?}"
+        );
+        assert!(runs.iter().any(|item| item.name == "main"));
     }
 }

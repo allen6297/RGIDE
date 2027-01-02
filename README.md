@@ -9,13 +9,14 @@ Windows is the primary target. Linux and macOS are supported.
 - Open a folder and browse an expandable nested file tree
 - Tabs, open/save/save all, new file, dirty `*` indicator. Tabs that share a file name include the parent folder
 - Tab close buttons use a close icon so they are not mistaken for unsaved markers
-- RoseGold syntax highlighting (vendored tree-sitter grammar from RoseGoldRust `890f606`)
+- RoseGold syntax highlighting (vendored tree-sitter grammar from RoseGoldRust `d1c17bf8a521cabafe1cc9b7b88e03fab1e6256f`), including trailing closures, builder blocks, struct field defaults, and `var`
 - Faint background tint for each `mod name { ... }` block; blocks with the same name share a color
 - Settings opens as an editor tab from the activity bar gear and the toolbar menu. Assign a custom module color there; the choice is saved
 - File-level `mod name;` declarations are not tinted
 - LSP diagnostics, completion, hover, and go-to-definition via `rosegold lsp`
 - Inline hints for parameter names and inferred types, from `rosegold lsp` when it answers and from the syntax tree otherwise. Turn them off in Settings. Hints are display-only and do not change the file or cursor positions
-- Gutter run button on `fn main`, click-to-toggle breakpoints that persist per file and follow line edits, and error or warning markers beside the git change markers. Marks and clicks follow the editor's laid-out rows, including while scrolling
+- Gutter run button on `main` and on any function with no required arguments. The gutter and the Run action call `rosegold run --fn <name>` for that function, including a nested `mod` function. Click-to-toggle breakpoints persist per file and follow line edits, and error or warning markers sit beside the git change markers. Marks and clicks follow the editor's laid-out rows, including while scrolling
+- Command palette actions for `rosegold check` and `rosegold mobile build`, including `--ios` and `--android`
 - Right-click menus on the explorer, tabs, editor, gutter, and terminal. Rename and delete keep open tabs, breakpoints, and the file tree in sync
 - Toolbar buttons, tabs, and other controls show hover and pressed feedback and use a pointer cursor. Disabled controls stay inactive
 - Activity bar beside the sidebar, with icons and tooltips for Explorer, Source Control, Debug, Outline, Extensions, and Settings. Source Control and Debug open in that sidebar. The bottom panel has Terminal and Debug. Debug output and the evaluate console stay in the bottom panel; the stack, variables, watches, and breakpoints stay in the sidebar
@@ -50,7 +51,7 @@ cargo run --release -- examples/sample
 
 Open `examples/sample/mods.rg` to see module tints. Open `examples/sample/ask.rg`, press Run, then type a name in the terminal and press Enter. Nested imports use folder modules (`import src.math.add` loads `src/math/add/lib.rg`).
 
-Debug starts `rosegold dap` from the configured compiler. Launch sends `program`, `cwd`, `args`, and `stopOnEntry`. Program output arrives as DAP `output` events. If the installed compiler has no `dap` command, RGIDE says so and does not start a session. Click the gutter beside a line to toggle a breakpoint, or press F9. Click the run mark on `fn main` to run the file. Right-click the explorer, a tab, the editor, the gutter, or the terminal for the matching actions.
+Debug starts `rosegold dap` from the configured compiler. Launch sends `program`, `cwd`, `args`, and `stopOnEntry`. Program output arrives as DAP `output` events. If the installed compiler has no `dap` command, RGIDE says so and does not start a session. Click the gutter beside a line to toggle a breakpoint, or press F9. Click the run mark on `main` or on another zero-argument function to run that function with `rosegold run --fn`. Right-click the explorer, a tab, the editor, the gutter, or the terminal for the matching actions.
 
 The toolbar backend control is a dropdown for Interpreter, LLVM, and Wasm. Interpreter runs `rosegold run <file> [args...]`. LLVM runs `rosegold llvm --run <file> [args...]`. Wasm runs `rosegold web <file> -o <html> --serve` and prints the local URL in the terminal. A compiler that streams `print` shows prompts before `io.read_line`. The native-link path is only a fallback when `llvm --run` fails to start. Collapsed explorer folders stay collapsed across git refreshes, tab switches, and panel toggles. Drag a panel edge to resize it; hiding and showing the panel restores that size.
 

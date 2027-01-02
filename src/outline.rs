@@ -45,7 +45,10 @@ fn collect(node: Node, source: &str, depth: usize, out: &mut Vec<OutlineItem>) {
             });
             next = depth + 1;
         }
-    } else if node.kind() == "function_declaration" || node.kind() == "function_item" {
+    } else if node.kind() == "function_declaration"
+        || node.kind() == "function_item"
+        || node.kind() == "method_declaration"
+    {
         if let Some(name) = node_name(node, source) {
             out.push(OutlineItem {
                 kind: OutlineKind::Function,
@@ -96,6 +99,17 @@ mod tests {
         let items = outline(&source);
         assert!(items.iter().any(|item| item.kind == OutlineKind::Module));
         assert!(items.iter().any(|item| item.kind == OutlineKind::Function));
+    }
+
+    #[test]
+    fn view_methods_stay_in_the_outline() {
+        let source = "struct CounterView {\n    @State count: Int = 0;\n    fn body(self): Node {\n        return view.vstack(8) {\n            view.button(\"Add\") fn () {\n                count = count + 1;\n            };\n        };\n    }\n}\nfn main() {\n    print($name);\n}\n";
+        let items = outline(source);
+        assert!(
+            items.iter().any(|item| item.name == "body"),
+            "outline should list methods in view structs, got {items:?}"
+        );
+        assert!(items.iter().any(|item| item.name == "main"), "{items:?}");
     }
 
     #[test]
