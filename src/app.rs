@@ -290,7 +290,7 @@ pub struct RgideApp {
     pane_gutters: RefCell<HashMap<u64, Rc<RefCell<Option<Bounds<Pixels>>>>>>,
     gutter_menu_line: Rc<std::cell::Cell<Option<usize>>>,
     applied_diagnostics: HashMap<PathBuf, u64>,
-    main_line_cache: RefCell<HashMap<PathBuf, (u64, Vec<usize>)>>,
+    main_line_cache: RefCell<HashMap<PathBuf, (u64, Vec<hints::RunnableFn>)>>,
     markdown_block_cache: RefCell<Option<(u64, Vec<MarkdownBlock>)>>,
     layout: Layout,
     split_drag: Option<(u64, Axis, f32, f32)>,
@@ -1205,6 +1205,21 @@ impl RgideApp {
     }
 
     fn run_active(&mut self, cx: &mut Context<Self>) {
+        let fn_name = self.runnable_at_cursor(cx);
+        self.run_function(fn_name, cx);
+    }
+
+    fn runnable_at_cursor(&self, cx: &App) -> Option<String> {
+        let editor = self.active_editor()?;
+        let line = editor.read(cx).cursor_position().line as usize;
+        let text = self.workspace.active_tab()?.current_text.clone();
+        hints::runnable_functions(&text)
+            .into_iter()
+            .find(|item| item.line == line)
+            .map(|item| item.name)
+    }
+
+    fn run_function(&mut self, fn_name: Option<String>, cx: &mut Context<Self>) {
         if self.terminal_running || self.run_starting {
             self.status = "A program is already running".into();
             cx.notify();
@@ -1248,7 +1263,17 @@ impl RgideApp {
                     let path = path.clone();
                     let cwd = cwd.clone();
                     let args = args.clone();
-                    async move { start_run_session(&compiler, &path, &cwd, backend, &args) }
+                    let fn_name = fn_name.clone();
+                    async move {
+                        start_run_session(
+                            &compiler,
+                            &path,
+                            &cwd,
+                            backend,
+                            &args,
+                            fn_name.as_deref(),
+                        )
+                    }
                 })
                 .await;
             this.update(cx, |this, cx| {
@@ -1302,6 +1327,99 @@ impl RgideApp {
             }
         }
         (Backend::Interpreter, typed, active)
+    }
+
+    fn check_active(&mut self, cx: &mut Context<Self>) {
+        let target = self
+            .workspace
+            .active_tab()
+            .map(|tab| tab.path.clone())
+            .filter(|path| file_tree::is_rosegold_file(path))
+            .or_else(|| self.workspace.root.clone());
+        let Some(target) = target else {
+            self.status = "Open a folder or a .rg file to check".into();
+            cx.notify();
+            return;
+        };
+        if self
+            .workspace
+            .active_tab()
+            .is_some_and(|tab| tab.dirty() && tab.path == target)
+        {
+            self.save_active(cx);
+        }
+        self.spawn_compiler_command(&["check".into(), target.to_string_lossy().into_owned()], cx);
+    }
+
+    fn mobile_build(&mut self, platform: Option<&str>, cx: &mut Context<Self>) {
+        let mut args = vec!["mobile".into(), "build".into()];
+        if let Some(flag) = platform {
+            args.push(flag.into());
+        }
+        self.spawn_compiler_command(&args, cx);
+    }
+
+    fn spawn_compiler_command(&mut self, args: &[String], cx: &mut Context<Self>) {
+        if self.terminal_running || self.run_starting {
+            self.status = "A program is already running".into();
+            cx.notify();
+            return;
+        }
+        let CompilerLookup::Found(found) = self.compiler.clone() else {
+            self.status = compiler::missing_compiler_message(&self.compiler)
+                .unwrap_or_else(|| "Compiler missing".into());
+            cx.notify();
+            return;
+        };
+        let cwd = self
+            .workspace
+            .root
+            .clone()
+            .or_else(|| {
+                self.workspace
+                    .active_tab()
+                    .and_then(|tab| tab.path.parent().map(|parent| parent.to_path_buf()))
+            })
+            .unwrap_or_else(|| PathBuf::from("."));
+        self.stop_terminal();
+        self.terminal_exit_reported = false;
+        self.show_output = true;
+        self.bottom_tab = BottomTab::Terminal;
+        self.run_starting = true;
+        self.status = "Starting…".into();
+        cx.notify();
+        let compiler = found.path;
+        let args = args.to_vec();
+        cx.spawn(async move |this, cx| {
+            let started = cx
+                .background_spawn({
+                    let compiler = compiler.clone();
+                    let args = args.clone();
+                    let cwd = cwd.clone();
+                    async move {
+                        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                        let session = TerminalSession::spawn_program(&compiler, &refs, Some(&cwd))?;
+                        let banner = format!("$ {} {}\n", compiler.display(), args.join(" "));
+                        Ok::<_, String>((session, banner))
+                    }
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.run_starting = false;
+                match started {
+                    Ok((session, banner)) => {
+                        this.terminal_output = banner;
+                        this.terminal = Some(session);
+                        this.terminal_running = true;
+                        this.status = "Running…".into();
+                    }
+                    Err(err) => this.status = err,
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn run_markdown(&mut self, path: PathBuf, block: Option<usize>, cx: &mut Context<Self>) {
@@ -2540,6 +2658,10 @@ impl RgideApp {
             "save-all" => self.save_all(cx),
             "format" => self.format_active(window, cx),
             "run" => self.run_active(cx),
+            "check" => self.check_active(cx),
+            "mobile-build" => self.mobile_build(None, cx),
+            "mobile-build-ios" => self.mobile_build(Some("--ios"), cx),
+            "mobile-build-android" => self.mobile_build(Some("--android"), cx),
             "debug" => self.start_debug(cx),
             "stop" => self.stop_run(cx),
             "toggle-breakpoint" => self.toggle_breakpoint_at_cursor(cx),
@@ -3881,21 +4003,22 @@ fn start_run_session(
     cwd: &std::path::Path,
     backend: Backend,
     args: &[String],
+    fn_name: Option<&str>,
 ) -> Result<(TerminalSession, String), String> {
     let wasm_out = runconfig::wasm_output_path(file);
-    if backend == Backend::Wasm {
+    if backend == Backend::Wasm && fn_name.is_none() {
         if let Some(parent) = wasm_out.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
     }
-    let argv = runconfig::backend_args(backend, file, args, &wasm_out);
+    let argv = runconfig::backend_args_for(backend, file, args, &wasm_out, fn_name);
     let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
     match TerminalSession::spawn_program(compiler, &refs, Some(cwd)) {
         Ok(session) => {
             let banner = format!("$ {} {}\n", compiler.display(), argv.join(" "));
             Ok((session, banner))
         }
-        Err(err) if backend == Backend::Llvm => {
+        Err(err) if backend == Backend::Llvm && fn_name.is_none() => {
             let output = compiler::native_run_path(file);
             if let Some(parent) = output.parent() {
                 let _ = std::fs::create_dir_all(parent);
@@ -6458,7 +6581,7 @@ impl RgideApp {
             {
                 lines.clone()
             } else {
-                let lines = hints::main_lines(&text);
+                let lines = hints::runnable_functions(&text);
                 cache.insert(path.clone(), (fingerprint, lines.clone()));
                 lines
             }
@@ -6500,7 +6623,11 @@ impl RgideApp {
             );
         for slot in slots {
             let line = slot.line;
-            let is_main = mains.contains(&line);
+            let run_name = mains
+                .iter()
+                .find(|item| item.line == line)
+                .map(|item| item.name.clone());
+            let is_main = run_name.is_some();
             let is_break = breaks.contains(&line);
             let severity = diagnostics.iter().find_map(|diag| {
                 if diag.range.start.line as usize == line {
@@ -6577,8 +6704,8 @@ impl RgideApp {
                         move |this, _, window, cx| {
                             this.layout.activate(pane_id, &path);
                             this.sync_active_from_layout();
-                            if is_main {
-                                this.run_active(cx);
+                            if let Some(name) = run_name.clone() {
+                                this.run_function(Some(name), cx);
                             } else if has_fix {
                                 this.quick_fix_line(line, window, cx);
                             } else if git_changed {

@@ -41,4 +41,35 @@ mod tests {
             "updated grammar should accept :: paths, comma imports, and mod name;"
         );
     }
+
+    fn assert_clean(source: &str) {
+        let tree = parse(source);
+        assert!(
+            !tree.root_node().has_error(),
+            "expected a clean parse, got {}",
+            tree.root_node().to_sexp()
+        );
+    }
+
+    #[test]
+    fn grammar_parses_view_builder_blocks() {
+        assert_clean("fn main() {\n    view.vstack(8) {\n        view.text(\"hi\");\n    };\n}\n");
+    }
+
+    #[test]
+    fn grammar_parses_trailing_closures() {
+        assert_clean(
+            "fn main() {\n    view.button(\"Add\") fn () {\n        print(1);\n    };\n}\n",
+        );
+    }
+
+    #[test]
+    fn grammar_parses_state_field_defaults() {
+        assert_clean("struct Counter {\n    @State count: Int = 0;\n}\n");
+    }
+
+    #[test]
+    fn grammar_parses_dollar_names() {
+        assert_clean("fn main() {\n    print($name);\n}\n");
+    }
 }
